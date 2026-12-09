@@ -2,6 +2,7 @@
 
 from .mapping import (
     GaugeStats,
+    broadcast_lambda,
     forward_map,
     gauge_values,
     gt_margins,
@@ -20,6 +21,7 @@ from .schedule import (
 
 __all__ = [
     "GaugeStats",
+    "broadcast_lambda",
     "NUM_TIMESTEPS",
     "calibrate_lambda_max",
     "diffusion_schedule",

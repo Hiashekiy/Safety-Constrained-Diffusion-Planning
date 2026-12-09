@@ -55,7 +55,20 @@ class MazeDataset:
         return table
 
     def blocked(self, mid: int) -> np.ndarray:
+        """Binary occupancy of map `mid`, for collision checks and Neural-IRIS."""
         return self.resolver.blocked(mid)
+
+    def cost(self, mid: int) -> np.ndarray:
+        """Raw occupancy cost grid of map `mid` in 0..100, original values kept."""
+        return self.resolver.cost(mid)
+
+    def condition_image(self, mid: int) -> np.ndarray:
+        """(H, W, 3) float32 network conditioning image of map `mid` in 0..100.
+
+        Training and inference must both read the map through this method so the
+        network never sees two different input conventions.
+        """
+        return self.resolver.condition_image(mid)
 
     def trajectory(self, mid: int, k: int) -> np.ndarray:
         pts = self.resolver.traj(mid, k)
@@ -70,5 +83,15 @@ class MazeDataset:
         return self.resolver.resolve(mid, k)
 
     def sample(self, mid: int, k: int):
-        """Return (blocked, trajectory, pair) for one sample."""
-        return self.blocked(mid), self.trajectory(mid, k), self.pair(mid, k)
+        """Return (blocked, trajectory, pair) for one sample.
+
+        The occupancy grid comes from the paired map `map_used`, because a few
+        trajectories were planned on a neighbouring map; the trajectory itself is
+        always read from the original `maze_{mid}_traj_{k}.npy`. A missing paired
+        map raises instead of falling back to the unpaired one.
+        """
+        pair = self.pair(mid, k)
+        map_used = pair[0]
+        blocked = self.blocked(map_used)
+        trajectory = self.trajectory(mid, k)
+        return blocked, trajectory, pair

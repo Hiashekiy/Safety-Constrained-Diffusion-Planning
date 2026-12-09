@@ -45,6 +45,62 @@ def _batched_call(func, *arrays):
     return func(*arrays)
 
 
+def broadcast_lambda(lam, shape: Tuple[int, ...], batched: bool) -> np.ndarray:
+    """Expand `lam` onto the shape of a gauge array, rejecting anything else.
+
+    `batched=True` means `shape == (B, N)`, `batched=False` means `(N,)`.
+
+    | lambda        | batched meaning            | unbatched meaning        |
+    |---------------|----------------------------|--------------------------|
+    | scalar        | shared by all samples/pts  | shared by all points     |
+    | `(B,)`       | one per sample             | -                        |
+    | `(B, 1)`     | one per sample             | -                        |
+    | `(B, N)`     | one per trajectory point   | -                        |
+    | `(1,)`       | one per sample             | shared by all points     |
+    | `(N,)`       | -                          | one per trajectory point |
+
+    A one-dimensional lambda is always read as one value per sample when the
+    call is batched, even if B happens to equal N. Unsupported shapes raise
+    instead of being silently reinterpreted.
+    """
+    lam = np.asarray(lam, dtype=np.float64)
+    if not np.all(np.isfinite(lam) | np.isinf(lam)):
+        raise ValueError("lambda must be finite or +inf, got NaN")
+    if lam.ndim == 0:
+        return np.full(shape, float(lam), dtype=np.float64)
+
+    if batched:
+        b, n = shape
+        if lam.ndim == 1:
+            if lam.shape[0] == b:
+                return np.repeat(lam[:, None], n, axis=1)
+        elif lam.ndim == 2:
+            if lam.shape == (b, 1):
+                return np.repeat(lam, n, axis=1)
+            if lam.shape == (b, n):
+                return np.array(lam, dtype=np.float64, copy=True)
+        raise ValueError(
+            f"cannot broadcast lambda of shape {lam.shape} onto a batched gauge "
+            f"array of shape {shape}; expected a scalar, (B,), (B, 1) or (B, N)"
+        )
+
+    (n,) = shape
+    if lam.ndim == 1 and lam.shape[0] in (1, n):
+        if lam.shape[0] == n:
+            return np.array(lam, dtype=np.float64, copy=True)
+        return np.full(shape, float(lam[0]), dtype=np.float64)
+    raise ValueError(
+        f"cannot broadcast lambda of shape {lam.shape} onto an unbatched gauge "
+        f"array of shape {shape}; expected a scalar, (1,) or (N,)"
+    )
+
+
+def _lambda_batch_axis(lam) -> np.ndarray:
+    """Give a 1-D per-point lambda of an unbatched call its leading batch axis."""
+    lam = np.asarray(lam, dtype=np.float64)
+    return lam[None] if lam.ndim == 1 else lam
+
+
 def offsets_from_halfspaces(A: np.ndarray, bias: np.ndarray, centre: np.ndarray) -> np.ndarray:
     """d_j = b_j - a_j . c for every halfspace, shape (..., M)."""
     A = np.asarray(A, dtype=np.float64)
@@ -78,7 +134,7 @@ def _forward_batched(z, centre, A, bias, lam, mask) -> np.ndarray:
     centre = np.asarray(centre, dtype=np.float64)
     v = z - centre
     g = _gauge_batched(z, centre, A, bias, mask)
-    lam = np.asarray(lam, dtype=np.float64) * np.ones(g.shape, dtype=np.float64)
+    lam = broadcast_lambda(lam, g.shape, batched=True)
     infinite = ~np.isfinite(lam)
     lam_safe = np.where(infinite, 1.0, lam)
     out = centre + v / (1.0 + g / lam_safe)[..., None]
@@ -89,7 +145,8 @@ def forward_map(z: np.ndarray, centre: np.ndarray, A: np.ndarray, bias: np.ndarr
                 lam: np.ndarray, mask: Optional[np.ndarray] = None) -> np.ndarray:
     """F_{P, lambda}(z) = c + (z - c) / (1 + g(z - c) / lambda); identity for lambda = inf."""
     if np.asarray(centre).ndim < BATCHED:
-        return _forward_batched(z[None], centre[None], A[None], bias[None], lam,
+        return _forward_batched(z[None], centre[None], A[None], bias[None],
+                                _lambda_batch_axis(lam),
                                 None if mask is None else np.asarray(mask)[None])[0]
     return _forward_batched(z, centre, A, bias, lam, mask)
 
@@ -121,7 +178,7 @@ def _inverse_batched(x, centre, A, bias, lam, mask, strict: bool,
     centre = np.asarray(centre, dtype=np.float64)
     v = x - centre
     g = _gauge_batched(x, centre, A, bias, mask)
-    lam = np.asarray(lam, dtype=np.float64) * np.ones(g.shape, dtype=np.float64)
+    lam = broadcast_lambda(lam, g.shape, batched=True)
 
     infinite = ~np.isfinite(lam)
     lam_safe = np.where(infinite, 1.0, lam)
@@ -160,7 +217,8 @@ def inverse_map(x: np.ndarray, centre: np.ndarray, A: np.ndarray, bias: np.ndarr
     returned statistics instead of raising.
     """
     if np.asarray(centre).ndim < BATCHED:
-        out, stats = _inverse_batched(x[None], centre[None], A[None], bias[None], lam,
+        out, stats = _inverse_batched(x[None], centre[None], A[None], bias[None],
+                                      _lambda_batch_axis(lam),
                                       None if mask is None else np.asarray(mask)[None], strict,
                                       max_amplification)
         return out[0], stats

@@ -7,12 +7,12 @@ branch: 90 uniform stations, one Neural-IRIS prediction each, then the
 
 from __future__ import annotations
 
-from typing import Optional, Tuple
+from typing import List, Optional, Tuple
 
 import numpy as np
 
 from ..geometry.halfspaces import to_unit_box
-from ..geometry.regions import RegionSequence, build_region_sequence
+from ..geometry.regions import RegionSequence, RegionValidityError, build_region_sequence
 from .stations import fixed_count_stations
 
 MAP_SIZE_M = 10.0
@@ -20,17 +20,20 @@ RESOLUTION_M = 0.1
 
 
 def snap_stations_to_free(stations_m: np.ndarray, blocked: np.ndarray, resolution_m: float = RESOLUTION_M,
-                          max_cells: int = 3) -> Tuple[np.ndarray, int]:
+                          max_cells: int = 3) -> Tuple[np.ndarray, int, List[int]]:
     """Move stations that sit on a wall cell to the nearest free cell centre.
 
     The guide trajectory is a coarse estimate and is not guaranteed collision
     free, but a region can only be built around a free centre. Returns the
-    repaired stations plus the number that had to move.
+    repaired stations, how many had to move, and the indices that could not be
+    repaired within `max_cells`. An unrepairable station is never left on the
+    obstacle: the caller has to reject the sample.
     """
     blocked = np.asarray(blocked)
     height, width = blocked.shape
     out = np.array(stations_m, dtype=np.float64, copy=True)
     moved = 0
+    unrepaired: List[int] = []
     for i, station in enumerate(out):
         col = int(np.floor(station[0] / resolution_m))
         row = int(np.floor(station[1] / resolution_m))
@@ -46,11 +49,12 @@ def snap_stations_to_free(stations_m: np.ndarray, blocked: np.ndarray, resolutio
                 if best is None or distance < best[0]:
                     best = (distance, r, c)
         if best is None:
+            unrepaired.append(i)
             continue
         _, r, c = best
         out[i] = (c * resolution_m - 0.5 * MAP_SIZE_M, r * resolution_m - 0.5 * MAP_SIZE_M)
         moved += 1
-    return out, moved
+    return out, moved, unrepaired
 
 
 def regions_from_guide(guide_m: np.ndarray, blocked: np.ndarray, adapter,
@@ -62,13 +66,21 @@ def regions_from_guide(guide_m: np.ndarray, blocked: np.ndarray, adapter,
     `guide_m` is the guide trajectory in the dataset world frame (\[-5, 5\] m).
     With `snap=True` stations that land on a wall cell move to the nearest free
     cell centre before the adapter runs; the returned stations are the repaired
-    ones.
+    ones. A station that cannot be repaired raises, and with
+    `on_invalid="copy_previous"` the returned sequence carries `valid=False`
+    whenever a copied region could not be verified against its station and the
+    map.
     """
     stations_m = fixed_count_stations(np.asarray(guide_m, dtype=np.float64) + 0.5 * MAP_SIZE_M, int(stations))
     if snap:
-        stations_m, moved = snap_stations_to_free(stations_m, blocked, resolution_m=resolution_m)
+        stations_m, moved, unrepaired = snap_stations_to_free(stations_m, blocked, resolution_m=resolution_m)
+        if unrepaired:
+            raise RegionValidityError(
+                f"stations {unrepaired} sit on blocked cells and no free cell was found within the snap radius"
+            )
     regions = adapter.infer(blocked, stations_m, resolution_m=resolution_m, batch_size=int(stations))
-    seq = build_region_sequence(regions, length=length, on_invalid=on_invalid)
+    seq = build_region_sequence(regions, length=length, on_invalid=on_invalid,
+                                stations_m=stations_m, blocked=blocked, resolution_m=resolution_m)
     return seq, stations_m - 0.5 * MAP_SIZE_M
 
 

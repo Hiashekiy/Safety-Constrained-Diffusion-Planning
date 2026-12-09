@@ -1,0 +1,99 @@
+"""Map pairing, map conditioning and the GT-guide policy on the real dataset."""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+
+from safety_diffusion.data import DEFAULT_DATA_DIR, MazeDataset
+from safety_diffusion.data.traj_map import BLOCKED_COST, wall_hits
+from safety_diffusion.sampling import NeuralIRISAdapter
+
+pytestmark = pytest.mark.skipif(
+    not DEFAULT_DATA_DIR.is_dir(), reason="maze_10k data directory is not available"
+)
+
+SHIFTED = (200, 0)          # pairing CSV: maze_200 traj_0 was planned on maze_199
+NEURAL_IRIS_WEIGHTS = (
+    DEFAULT_DATA_DIR.parents[2] / "Safety-Constrained Diffusion Planning"
+    / "third_party" / "Neural-IRIS" / "models" / "neural_iris_net_best.pth"
+)
+
+
+@pytest.fixture(scope="module")
+def dataset() -> MazeDataset:
+    return MazeDataset()
+
+
+@pytest.fixture(scope="module")
+def adapter():
+    pytest.importorskip("src.neural_iris")
+    return NeuralIRISAdapter(crop_m=2.0, patch_size=128, device="cpu")
+
+
+def test_sample_loads_the_paired_map(dataset):
+    blocked, traj, pair = dataset.sample(*SHIFTED)
+    assert pair[0] == 199
+    assert np.array_equal(blocked, dataset.blocked(199))
+    assert not np.array_equal(blocked, dataset.blocked(200))
+    assert wall_hits(blocked, traj) == 0
+    assert wall_hits(dataset.blocked(200), traj) > 0
+
+
+def test_missing_paired_map_raises_instead_of_falling_back():
+    private = MazeDataset()          # not the shared fixture: this one is patched
+    private.pair = lambda mid, k: (999999, 0, 0, "shifted")
+    with pytest.raises(FileNotFoundError):
+        private.sample(0, 0)
+
+
+def test_condition_image_keeps_the_raw_cost(dataset):
+    condition = dataset.condition_image(0)
+    cost = dataset.cost(0)
+    assert condition.shape == (100, 100, 3)
+    assert condition.dtype == np.float32
+    assert condition.min() >= 0.0 and condition.max() <= 100.0
+    for channel in range(3):
+        assert np.array_equal(condition[..., channel], cost)
+    # the old convention was a 0/1 free mask; the network must see the cost
+    assert condition.max() == 100.0
+
+
+def test_blocked_stays_binary_for_collision_checks(dataset):
+    blocked = dataset.blocked(0)
+    assert set(np.unique(blocked).tolist()) <= {0, 1}
+    assert np.array_equal(blocked, (dataset.cost(0) >= BLOCKED_COST).astype(np.uint8))
+
+
+def test_training_sample_uses_the_same_condition_image(dataset, adapter):
+    from safety_diffusion.data.gauge_dataset import build_gauge_sample
+
+    sample = build_gauge_sample(0, 0, dataset=dataset, adapter=adapter)
+    map_used = sample.diagnostics["map_used"]
+    assert np.array_equal(sample.occupancy, dataset.condition_image(map_used))
+    assert np.array_equal(sample.blocked, dataset.blocked(map_used))
+
+
+def test_gt_guide_is_the_default(dataset, adapter):
+    from safety_diffusion.data.gauge_dataset import build_gauge_sample
+
+    _, traj_m, _ = dataset.sample(0, 0)
+    sample = build_gauge_sample(0, 0, dataset=dataset, adapter=adapter)
+    assert sample.diagnostics["guide_is_gt"] is True
+    assert np.allclose(sample.guide_trajectory, (traj_m + 5.0) / 5.0 - 1.0)
+    assert np.allclose(sample.start, sample.gt_trajectory[0])
+    assert np.allclose(sample.goal, sample.gt_trajectory[-1])
+    assert np.allclose(sample.start, (traj_m[0] + 5.0) / 5.0 - 1.0)
+    assert np.allclose(sample.goal, (traj_m[-1] + 5.0) / 5.0 - 1.0)
+
+
+def test_explicit_guide_is_used_and_endpoints_stay_gt(dataset, adapter):
+    from safety_diffusion.data.gauge_dataset import build_gauge_sample
+
+    _, traj_m, _ = dataset.sample(0, 0)
+    guide_m = traj_m + 0.05
+    sample = build_gauge_sample(0, 0, dataset=dataset, adapter=adapter, guide_trajectory=guide_m)
+    assert sample.diagnostics["guide_is_gt"] is False
+    assert np.allclose(sample.guide_trajectory, (guide_m + 5.0) / 5.0 - 1.0)
+    assert np.allclose(sample.start, (traj_m[0] + 5.0) / 5.0 - 1.0)
+    assert np.allclose(sample.goal, (traj_m[-1] + 5.0) / 5.0 - 1.0)

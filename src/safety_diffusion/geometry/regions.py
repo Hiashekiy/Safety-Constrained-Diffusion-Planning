@@ -8,7 +8,7 @@ edge masks and region types, padded to a rectangular batch of arrays.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Sequence
+from typing import Any, Dict, List, Optional, Sequence
 
 import numpy as np
 
@@ -61,6 +61,7 @@ class RegionSequence:
     offsets: np.ndarray      # (180, M) d_j, zero where masked out
     kinds: List[str] = field(default_factory=list)
     diagnostics: Dict[str, Any] = field(default_factory=dict)
+    valid: bool = True
 
     def __len__(self) -> int:
         return len(self.regions)
@@ -100,14 +101,46 @@ def _overlap_region(left: Region, right: Region, index: int) -> Region:
     return Region(A=A, bias=bias, centre=centre, vertices=vertices, kind="overlap")
 
 
+def _covers(region: Region, point: np.ndarray, tol: float = 1e-9) -> bool:
+    return bool(np.all(region.A @ np.asarray(point, dtype=np.float64) <= region.bias + tol))
+
+
+def _is_obstacle_free(region: Region, blocked: np.ndarray, resolution_m: float) -> bool:
+    """True when no sampled point of the polygon falls on a blocked cell.
+
+    `blocked` is indexed from the map origin (0, 0), which is the frame the
+    adapter returns its regions in.
+    """
+    vertices = region.vertices
+    mids = 0.5 * (vertices + np.roll(vertices, -1, axis=0))
+    pts = np.vstack([vertices, mids, region.centre[None, :]])
+    height, width = np.asarray(blocked).shape
+    cols = np.floor(pts[:, 0] / resolution_m).astype(int)
+    rows = np.floor(pts[:, 1] / resolution_m).astype(int)
+    inside = (rows >= 0) & (rows < height) & (cols >= 0) & (cols < width)
+    if not inside.all():
+        return False
+    return not bool(np.any(np.asarray(blocked)[rows, cols] > 0))
+
+
 def build_region_sequence(regions: Sequence[Any], length: int = REGION_LENGTH,
-                          on_invalid: str = "raise") -> RegionSequence:
+                          on_invalid: str = "raise",
+                          stations_m: Optional[np.ndarray] = None,
+                          blocked: Optional[np.ndarray] = None,
+                          resolution_m: float = 0.1) -> RegionSequence:
     """Build the padded 180-region sequence from 90 adapter regions.
 
     `on_invalid="raise"` (the default) refuses a sample that contains a region
-    without a usable interior. `on_invalid="copy_previous"` replaces the
-    offending region with the previous valid one, exactly like the documented
-    terminal copy, and records every replacement in `diagnostics`.
+    without a usable interior, which is what the training data build uses.
+
+    `on_invalid="copy_previous"` replaces the offending region with the previous
+    valid one and records every replacement in `diagnostics`. A copied region is
+    never accepted on its own: it must still cover the station it replaces and
+    stay obstacle free on `blocked`. When that cannot be verified - no
+    `stations_m`, no `blocked`, or a copied *overlap* region, which has no
+    station of its own - the sequence comes back with `valid=False` and the
+    offending indices listed in `diagnostics["unverified_regions"]`. Callers must
+    then reject the sample instead of treating the copy as a safe region.
     """
     if on_invalid not in ("raise", "copy_previous"):
         raise ValueError(f"unknown on_invalid policy: {on_invalid}")
@@ -141,6 +174,7 @@ def build_region_sequence(regions: Sequence[Any], length: int = REGION_LENGTH,
                 raise
             failed.append({"index": 2 * i, "reason": str(exc)})
             raw.append(None)
+    raw_invalid = [i for i, slot in enumerate(raw) if slot is None]
     originals = raw if on_invalid == "raise" else _fill(raw, "original", None)
 
     overlaps_raw: List[Optional[Region]] = []
@@ -152,7 +186,27 @@ def build_region_sequence(regions: Sequence[Any], length: int = REGION_LENGTH,
                 raise
             failed.append({"index": 2 * i + 1, "reason": str(exc)})
             overlaps_raw.append(None)
+    overlap_invalid = [i for i, slot in enumerate(overlaps_raw) if slot is None]
     overlaps = overlaps_raw if on_invalid == "raise" else _fill(overlaps_raw, "overlap", None)
+
+    unverified: List[Dict[str, Any]] = []
+    for slot in raw_invalid:
+        region = originals[slot]
+        if stations_m is None:
+            unverified.append({"index": 2 * slot,
+                               "reason": "copied original region cannot be verified without stations_m"})
+        elif not _covers(region, np.asarray(stations_m, dtype=np.float64)[slot]):
+            unverified.append({"index": 2 * slot,
+                               "reason": f"copied original region does not cover station {slot}"})
+        elif blocked is None:
+            unverified.append({"index": 2 * slot,
+                               "reason": "copied original region cannot be verified without the occupancy map"})
+        elif not _is_obstacle_free(region, blocked, resolution_m):
+            unverified.append({"index": 2 * slot,
+                               "reason": f"copied original region at station {slot} touches blocked cells"})
+    for slot in overlap_invalid:
+        unverified.append({"index": 2 * slot + 1,
+                           "reason": "copied overlap region has no station to verify coverage against"})
 
     ordered: List[Region] = []
     for i, original in enumerate(originals):
@@ -186,6 +240,7 @@ def build_region_sequence(regions: Sequence[Any], length: int = REGION_LENGTH,
     diagnostics = {
         "edges_max": int(m_max),
         "failed_regions": failed,
+        "unverified_regions": unverified,
         "copied_regions": int(sum(1 for r in ordered if r.kind.startswith("copied"))),
         "overlap_count": len(overlaps),
         "original_area_median": float(np.median([r.area for r in originals])),
@@ -196,4 +251,5 @@ def build_region_sequence(regions: Sequence[Any], length: int = REGION_LENGTH,
     return RegionSequence(
         regions=ordered, A=A, bias=bias, mask=mask, centre=centre,
         offsets=offsets, kinds=[r.kind for r in ordered], diagnostics=diagnostics,
+        valid=not unverified,
     )

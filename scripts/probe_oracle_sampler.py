@@ -69,6 +69,9 @@ def main() -> int:
     adapter = NeuralIRISAdapter(crop_m=2.0, patch_size=128, device=device)
     seq, _ = regions_from_guide(traj_m, blocked, adapter, stations=90,
                                 on_invalid="copy_previous")
+    if not seq.valid:
+        raise SystemExit("guide regions contain unverified copies: %s"
+                         % seq.diagnostics["unverified_regions"])
     A, bias, centre, mask = regions_to_unit_box(seq)
     gt_unit = (np.asarray(traj_m) + 5.0) / 5.0 - 1.0
     target = fixed_count_stations(gt_unit, 180)
@@ -85,8 +88,11 @@ def main() -> int:
     def provider(guide_unit, device_name):
         return regions
 
-    result = sampler.sample(image=torch.zeros(1, 3, 100, 100), start=torch.zeros(1, 2),
-                            goal=torch.zeros(1, 2), region_provider=provider, seed=0)
+    # The sampler now enforces the physical endpoints, so they are the GT ends.
+    endpoints_start = torch.tensor(target[[0]], dtype=torch.float32)
+    endpoints_goal = torch.tensor(target[[-1]], dtype=torch.float32)
+    result = sampler.sample(image=torch.zeros(1, 3, 100, 100), start=endpoints_start,
+                            goal=endpoints_goal, region_provider=provider, seed=0)
     out = result["trajectory"][0]
     error = np.linalg.norm(out - target, axis=1)
     print("oracle replay: max |error| %.3e m, mean %.3e m" %

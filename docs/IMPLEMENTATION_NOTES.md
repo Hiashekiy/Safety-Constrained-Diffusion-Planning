@@ -44,7 +44,8 @@
 
 - 权重加载 $1.0\ \mathrm{s}$；参数量 基础 $83{,}783{,}746$、新增 $776{,}640$、合计 $84{,}560{,}386$；
 - 门控为 $0$ 时与原始网络逐元素差 $0$；零初始化时与原始网络逐元素差 $0$；
-- 扰动调制头后差 $5.173\times10^{-3}$，说明 hook 真的生效。
+- 扰动调制头后差 $5.031\times10^{-3}$，说明 hook 真的生效；
+- 送入策略的区域几何是 `to_unit_box` 归一化后的单位框数据。
 
 `scripts/probe_oracle_sampler.py`：把固定 GT 的干净潜变量反解成每一步应输出的噪声。环路正确时 $100$ 步后仍等于 GT；实测最大偏差 $2.9\times10^{-7}\ \mathrm{m}$（$\approx$ float32 精度），$g$ 最大值与 GT 完全一致，`invalid_points` 为 $0$。
 
@@ -59,27 +60,29 @@ $F^{-1}$ 只在 $g<\lambda$ 上有定义，$g\to\lambda^-$ 时放大系数 $\lam
 
 训练用 GT 时不会触发（GT 的 $g$ 最大 $0.8085$，$\lambda$ 最小为 $1$）。
 
+采样环路不再容忍这种失败：每一步检查 `stats.valid`，默认 `on_inverse_failure="raise"` 抛出 `InverseMapFailure`（带 $t$、$\lambda$、无效点索引）；`"mark"` 只把失败样本标记为无效并把其轨迹置为 NaN，未转换的坐标不会进入下一阶段，也不会污染同批其它样本。
+
 ### 3.2 引导轨迹的区域修复
 
-引导轨迹是网络在 $t=90$ 的一次预测，不保证无碰撞，也不保证相邻站点区域相交。实测 maze_0 traj_0：
+引导轨迹是网络在 $t=90$ 的一次预测，不保证无碰撞，也不保证相邻站点区域相交。无效区域一律显式拒绝，不再回退到裁剪矩形这类未做障碍分离的“假安全区域”：
 
-- $6/90$ 个站点落在墙格，`snap_stations_to_free` 把它们移到最近的自由格中心（最多 $3$ 格）；
-- 原始区域退化 $0$ 个，但相邻区域不相交导致 $10$ 个交集为空；
-- `on_invalid="copy_previous"` 用最近的有效邻居填充，记入 `failed_regions` 与 `copied_regions`。
+- 站点落在墙格时，`snap_stations_to_free` 把它们移到最近的自由格中心（最多 $3$ 格）；半径内找不到自由格的站点会被报告，调用方必须拒绝该样本；
+- Neural-IRIS 输出无效（无半空间、非有限、不是有界多边形、面积非正）或种子站点不在生成区域内时，`NeuralIRISAdapter.infer` 抛出带 station 索引的 `NeuralIRISError`；
+- `on_invalid="copy_previous"` 复制的区域必须通过验证（覆盖被替换站点的站点、不触碰障碍格）；无法验证（例如复制的是交集区域，或没传站点与地图）时 `seq.valid=False`，样本作废；
+- 训练数据构建使用默认的 `on_invalid="raise"`，无效样本整条剔除。
 
-maze_4813 traj_0 是 $4$ 个站点落墙、$7$ 个区域被填充、交集最小 $0.821\ \mathrm{m^2}$。默认仍是 `on_invalid="raise"`，训练数据可以用它把这类样本整条剔除。
+实测 maze_0 traj_0（未训练分支的引导轨迹）：$6/90$ 个站点落墙并被吸附；吸附后第 $4$ 个站点的区域不覆盖站点，样本被拒绝。maze_4813 traj_0 同样在第 $54$ 个站点被拒绝。
 
 ### 3.3 未训练时的端到端采样
 
-`scripts/demo_gauge_pipeline.py --seed 0/1/2`（maze_0 traj_0）测得：
+修复后 `scripts/demo_gauge_pipeline.py`（maze_0 traj_0，seed 0）在区域生成阶段即被拒绝并以退出码 $1$ 结束：
 
-| 种子 | 区域内比例 | 碰墙 | $g$ 最大 | 路径长度 | 起点偏差 | `invalid_points` |
-|---|---|---|---|---|---|---|
-| 0 | $100\%$ | $2$ | $0.998$ | $112.7\ \mathrm{m}$ | $6.80\ \mathrm{m}$ | $812$ |
-| 1 | $100\%$ | $4$ | $0.999$ | — | $0.31\ \mathrm{m}$ | $780$ |
-| 2 | $100\%$ | $1$ | $0.998$ | — | $6.73\ \mathrm{m}$ | $775$ |
+```text
+sample rejected: the guide trajectory produced no usable safe regions
+  NeuralIRISError: station 55: seed station [3.3, 2.6] m is outside the generated safe region
+```
 
-引导轨迹自身碰墙 $11/11/15$ 个点。轨迹点确实被压进各自区域（$g<1$），但顺序被打破、端点漂移，路径长度是引导的约 $9$ 倍。把 $\lambda_{\max}$ 放大 $10^4$ 倍（映射近似恒等）后结果几乎不变，说明偏差来自未训练的网络本身，而不是 Gauge 映射或采样环路。
+也就是说，未训练分支在 $t=90$ 给出的引导轨迹会产出不覆盖种子站点的区域；按当前策略这类样本必须拒绝，不能用未验证的区域继续采样。修复前该样本会被静默接受并继续采样（引导轨迹自身碰墙 $11$ 个点、端点漂移、路径长度约为引导的 $9$ 倍），说明偏差来自未训练的网络本身。训练分支权重后需要重新统计该演示。
 
 ## 4. 复现命令
 
@@ -92,4 +95,10 @@ $py = "E:\CondaEnvData\envs\GGMPC\python.exe"
 & $py scripts\demo_gauge_pipeline.py --seed 0 --out outputs\gauge_demo
 ```
 
-`demo_gauge_pipeline.py` 写出 `outputs/gauge_demo/sampling.npz`、`summary.json` 与 `sampling.png`（占用图 + 绿区域 + 橙色引导 + 红色最终轨迹）。
+`demo_gauge_pipeline.py` 在样本被接受时写出 `outputs/gauge_demo/sampling.npz`、`summary.json` 与 `sampling.png`（占用图 + 绿区域 + 橙色引导 + 红色最终轨迹）；引导区域无效时直接拒绝并退出。
+
+新增的针对性测试：
+
+```powershell
+& $py -m pytest tests -q
+```

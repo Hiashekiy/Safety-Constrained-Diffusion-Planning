@@ -31,12 +31,14 @@ def main() -> int:
         blocked, stations, resolution_m=0.1, batch_size=90)
     seq = build_region_sequence(regions)
 
-    A = torch.tensor(seq.A, dtype=torch.float32)[None].repeat(2, 1, 1, 1)
-    bias = torch.tensor(seq.bias, dtype=torch.float32)[None].repeat(2, 1, 1)
-    centre = torch.tensor(seq.centre, dtype=torch.float32)[None].repeat(2, 1, 1)
+    A_n, bias_n, centre_n = to_unit_box(seq.A, seq.bias, seq.centre)
+    # The policy is fed unit-box geometry, the convention the training data build
+    # and the sampler both use.
+    A = torch.tensor(A_n, dtype=torch.float32)[None].repeat(2, 1, 1, 1)
+    bias = torch.tensor(bias_n, dtype=torch.float32)[None].repeat(2, 1, 1)
+    centre = torch.tensor(centre_n, dtype=torch.float32)[None].repeat(2, 1, 1)
     mask = torch.tensor(seq.mask, dtype=torch.bool)[None].repeat(2, 1, 1)
 
-    A_n, bias_n, centre_n = to_unit_box(seq.A, seq.bias, seq.centre)
     gt = fixed_count_stations(traj + 5.0, 180)
     g = gauge_values(gt, seq.centre, seq.A, seq.bias, seq.mask)
     print("gauge of gt: max %.4f, lambda_max %.3f" % (g.max(), calibrate_lambda_max(g)))

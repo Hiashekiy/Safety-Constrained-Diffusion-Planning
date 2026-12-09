@@ -13,15 +13,19 @@ from torch import nn
 EDGE_DIM = 3
 TOKEN_DIM = 128
 HIDDEN_DIM = 64
-MAP_HALF_SIZE_M = 5.0      # metres from the map centre (0..10 m) to a unit box
-DISTANCE_TO_UNIT_BOX = 2.0 / (2.0 * MAP_HALF_SIZE_M)   # d in metres -> fraction of the box width
 
 
 def region_token_inputs(A: torch.Tensor, bias: torch.Tensor, centre: torch.Tensor,
                         mask: torch.Tensor) -> torch.Tensor:
-    """Edge features (B, N, M, 3); expects halfspaces already in the unit box."""
+    """Edge features (B, N, M, 3); expects halfspaces already in the unit box.
+
+    `d = b - a . c` is used as it stands: `to_unit_box()` has already divided
+    the metre distance by the map half width (s = 5 m), so `d` here is
+    `d_m / s` and must not be scaled a second time. Training and inference both
+    feed unit-box geometry.
+    """
     d = bias - (A * centre.unsqueeze(-2)).sum(dim=-1)                 # (B, N, M)
-    edges = torch.stack([A[..., 0], A[..., 1], d * DISTANCE_TO_UNIT_BOX], dim=-1)
+    edges = torch.stack([A[..., 0], A[..., 1], d], dim=-1)
     return torch.where(mask.unsqueeze(-1), edges, torch.zeros_like(edges))
 
 

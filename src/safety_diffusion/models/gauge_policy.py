@@ -62,6 +62,7 @@ class GaugeDiPPERPolicy(nn.Module):
         self.fusion = PolygonConditionFusion(token_dim=side_dim)
         self.film = PolygonFiLM(scales=scales, token_dim=side_dim)
 
+        self._base_frozen = False
         self._side: Optional[torch.Tensor] = None
         self._gate: Optional[torch.Tensor] = None
         self._handles = []
@@ -108,16 +109,22 @@ class GaugeDiPPERPolicy(nn.Module):
                 region_mask: Optional[torch.Tensor] = None,
                 image: Optional[torch.Tensor] = None,
                 start: Optional[torch.Tensor] = None,
-                goal: Optional[torch.Tensor] = None) -> torch.Tensor:
+                goal: Optional[torch.Tensor] = None,
+                side: bool = True) -> torch.Tensor:
         """Predict the latent noise, optionally modulated by the polygon side branch.
 
         Either pass `polygon_features` (B, 180, 128) or the region tensors, and
-        `gauge_scale_code` as the (B, 2) or (B,) Gauge scale code.
+        `gauge_scale_code` as the (B, 2) or (B,) Gauge scale code. With
+        `side=False` the polygon branch is skipped completely and the plain base
+        network is called, which is the baseline DiPPeR path.
         """
         if obs_cond is None:
             if image is None or start is None or goal is None:
                 raise ValueError("provide obs_cond or image/start/goal")
             obs_cond = self.encode_obs(image, start, goal)
+
+        if not side:
+            return self.base.predict_noise(sample, timestep, obs_cond)
 
         if polygon_features is None:
             if region_A is None or region_bias is None or region_centre is None or region_mask is None:
@@ -145,11 +152,21 @@ class GaugeDiPPERPolicy(nn.Module):
 
     def train(self, mode: bool = True):  # noqa: D401 - keep the base network frozen when asked
         super().train(mode)
+        if self._base_frozen:
+            self.base.eval()
         return self
 
     def freeze_base(self) -> None:
+        """Freeze the original DiPPeR parameters and keep the base in eval mode."""
         for parameter in self.base.parameters():
             parameter.requires_grad_(False)
+        self._base_frozen = True
+        self.base.eval()
+
+    def trainable_parameters(self):
+        """Parameters the Gauge training entry is allowed to update: the side branch."""
+        for module in (self.polygon_encoder, self.gauge_encoder, self.fusion, self.film):
+            yield from module.parameters()
 
     def parameter_counts(self) -> Dict[str, int]:
         total = sum(p.numel() for p in self.parameters())

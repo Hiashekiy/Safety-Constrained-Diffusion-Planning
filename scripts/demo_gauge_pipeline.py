@@ -23,6 +23,8 @@ from safety_diffusion.data import MazeDataset
 from safety_diffusion.gauge import calibrate_lambda_max, diffusion_schedule, gauge_values
 from safety_diffusion.models import GaugeDiPPERPolicy
 from safety_diffusion.sampling import NeuralIRISAdapter
+from safety_diffusion.sampling.neural_iris_adapter import NeuralIRISError
+from safety_diffusion.geometry.regions import RegionValidityError
 from safety_diffusion.sampling.regions import regions_from_guide, regions_to_unit_box
 from safety_diffusion.training import GaugeSampler
 
@@ -145,29 +147,45 @@ def main() -> int:
     lambda_max = calibrate_lambda_max(g_gt) * args.lambda_scale
     print("lambda_max %.3f, gt gauge max %.4f" % (lambda_max, float(g_gt.max())))
 
-    image = torch.as_tensor(np.repeat(blocked[None, None, ...].astype(np.float32), 3, axis=1))
+    # The network sees the raw 0..100 occupancy cost of the paired map, exactly as
+    # the training data build does; the binary grid stays for collision checks.
+    condition = dataset.condition_image(int(pair[0]))
+    image = torch.as_tensor(condition).permute(2, 0, 1).unsqueeze(0)
     start = torch.tensor(gt_unit[[0]], dtype=torch.float32)
     goal = torch.tensor(gt_unit[[-1]], dtype=torch.float32)
 
     def provider(guide_unit: np.ndarray, device_name: str):
         seq, _ = regions_from_guide(guide_unit[0] * 5.0, blocked, adapter,
                                     stations=args.stations, on_invalid="copy_previous")
+        if not seq.valid:
+            raise RegionValidityError(
+                "guide regions contain unverified copies: %s" % seq.diagnostics["unverified_regions"])
         A, bias, centre, mask = regions_to_unit_box(seq)
         print("  guide regions: overlaps %d, min area %.3f m^2, copied %d, min offset %.3f m" %
               (seq.diagnostics["overlap_count"], seq.diagnostics["overlap_area_min"],
                seq.diagnostics["copied_regions"], seq.min_offset))
         return A[None], bias[None], centre[None], mask[None]
 
+    # The side branch is untrained, so inverse-map failures are expected here. They are
+    # marked per sample and reported instead of silently continuing with unmapped
+    # coordinates; pass on_inverse_failure="raise" to abort on the first failure.
     sampler = GaugeSampler(policy, lambda_max, alphas_cumprod=diffusion_schedule()["alphas_cumprod"],
-                           device=device)
+                           device=device, on_inverse_failure="mark")
     started = time.time()
-    result = sampler.sample(image=image, start=start, goal=goal,
-                            region_provider=provider, seed=args.seed)
+    try:
+        result = sampler.sample(image=image, start=start, goal=goal,
+                                region_provider=provider, seed=args.seed)
+    except (NeuralIRISError, RegionValidityError) as exc:
+        # An invalid guide region is a rejected sample, never a silently repaired one.
+        print("sample rejected: the guide trajectory produced no usable safe regions")
+        print("  %s: %s" % (type(exc).__name__, exc))
+        return 1
     elapsed = time.time() - started
     trajectory = result["trajectory"][0]
     guide = None if result["guide"] is None else result["guide"][0]
 
     print("sampling %.1f s, log %s" % (elapsed, json.dumps(result["log"])))
+    print("valid samples %s, inverse failures %d" % (result["valid"].tolist(), len(result["failures"])))
     print("trajectory range x [%.3f, %.3f] y [%.3f, %.3f]" %
           (trajectory[:, 0].min(), trajectory[:, 0].max(), trajectory[:, 1].min(), trajectory[:, 1].max()))
     print("finite:", bool(np.isfinite(trajectory).all()))

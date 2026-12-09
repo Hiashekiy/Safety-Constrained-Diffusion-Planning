@@ -86,6 +86,9 @@ map_used, hits_own, hits_used, status = res.resolve(map_id, k)
 ```
 
 判定依据是轨迹点落在障碍格内的数量 `wall_hits(blocked, pts)`，全零才算匹配。`MapResolver` 内缓存已加载的地图。
+
+- `MazeDataset.sample(mid, k)` 返回的占据图来自配对结果 `map_used`，轨迹仍读原始文件；配对地图缺失时抛 `FileNotFoundError`，不回退到未配对地图。
+- 网络条件输入统一走 `MazeDataset.condition_image(map_id)`（0~100 原始占据代价，`(H,W,3)` float32），训练与推理共用；`blocked()` 二值图只用于碰撞检测与 Neural-IRIS。
 ## 4. Gauge 条件扩散接口
 
 实现见 `docs/IMPLEMENTATION_NOTES.md`。入口：
@@ -110,5 +113,8 @@ eps = policy(sample=x_t, timestep=t, obs_cond=obs,
 - 区域几何、轨迹、起终点统一在 $[-1,1]^2$ 单位框里；`regions_to_unit_box` 是均匀缩放，$g$ 与 $\lambda$ 的判据不变。
 - `region_A (B,180,M,2)`、`region_bias (B,180,M)`、`region_centre (B,180,2)`、`region_mask (B,180,M)`；`M` 是序列内的最大半空间数，短区域用 `mask` 标出无效行。
 - `gauge_scale_code (B,2)` 为 $[\ell_\lambda,a_\lambda]$；`polygon_gate` 是标量 $m_P(n)$，为 $0$ 时输出与原始网络逐元素相同。
-- `GaugeSampler.sample(...)` 的 `region_provider(guide_unit, device)` 返回 `(A,bias,centre,mask)`，在 $t=90$ 调用一次。
+- `GaugeSampler.sample(...)` 必须传入 `start`、`goal`（单位框物理坐标）：最终轨迹与引导轨迹的端点被精确固定，Gauge 阶段的潜变量端点是 $F^{-1}_{P,\lambda}(x_e)$（首/末区域），不写入物理坐标。
+- `mode="gauge"`（默认）必须提供 `region_provider(guide_unit, device)`，返回 `(A,bias,centre,mask)`，在 $t=90$ 调用一次；`mode="baseline"` 是纯 DiPPeR 环路，不接受 `region_provider`，也不启用 Gauge 映射与 Polygon-FiLM。
+- 每一步检查逆映射 `stats.valid`：`on_inverse_failure="raise"`（默认）抛 `InverseMapFailure`（含 $t$、$\lambda$、无效点索引），`"mark"` 只标记失败样本并把其轨迹置为 NaN，未转换坐标不会进入下一阶段。
+- `regions_from_guide(..., on_invalid="copy_previous")` 的返回值必须检查 `seq.valid`；覆盖性或地图安全性无法验证的复制区域会使其为 `False`。
 - 训练步 `build_gauge_step(gt, A, bias, centre, mask, timestep, lambda_max, alphas_cumprod, rng)` 返回 `GaugeStep`，含网络输入、监督噪声与诊断。
