@@ -1,6 +1,11 @@
-"""Small-scale formal training run on real samples.
+"""Formal training run of the Gauge side branch.
 
     & $py scripts\train_gauge.py --limit 16 --steps 20 --batch-size 4
+    & $py scripts\train_gauge.py --cache-dir outputs\sample_cache --device cuda --epochs 100
+
+Without `--cache-dir` the samples are built on the fly from the pairing table.
+With it the samples are read lazily from disk, one mini-batch at a time, and the
+`lambda_max` calibrated over the whole set comes from `cache_meta.json`.
 
 Reports the noise MSE per step, the gradient norm of the side branch, how far
 the side-branch parameters moved, and a checksum proving the frozen DiPPeR
@@ -10,6 +15,7 @@ weights did not change.
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 import sys
 from pathlib import Path
@@ -24,32 +30,48 @@ from safety_diffusion.training import TrainConfig, train
 CHECKPOINT = ROOT / "third_party/dipper/models/model_logg_epoch_5_batch_71999.pth"
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--limit", type=int, default=16, help="number of pairing rows to use")
-    parser.add_argument("--steps", type=int, default=20)
-    parser.add_argument("--batch-size", type=int, default=4)
-    parser.add_argument("--lr", type=float, default=1e-4)
-    parser.add_argument("--seed", type=int, default=0)
-    parser.add_argument("--out", type=Path, default=ROOT / "outputs" / "gauge_train_small")
-    args = parser.parse_args()
-
-    import csv
-
-    pairs = []
+def read_pairs(limit: int | None) -> list[tuple[int, int]]:
+    pairs: list[tuple[int, int]] = []
     with (ROOT / "data" / "traj_map_pairing.csv").open(encoding="utf-8") as handle:
         for row in csv.DictReader(handle):
             pairs.append((int(row["map_in_name"]), int(row["traj_index"])))
-            if len(pairs) >= args.limit:
+            if limit is not None and len(pairs) >= limit:
                 break
+    return pairs
 
-    config = TrainConfig(checkpoint=CHECKPOINT, output_dir=args.out, pairs=pairs,
-                         steps=args.steps, batch_size=args.batch_size,
-                         learning_rate=args.lr, seed=args.seed)
-    summary = train(config, dataset=MazeDataset(),
-                    adapter=NeuralIRISAdapter(crop_m=2.0, patch_size=128, device="cpu"))
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--limit", type=int, default=16, help="number of pairing rows to use")
+    parser.add_argument("--cache-dir", type=Path, default=None,
+                        help="train from the sample cache instead of building samples")
+    parser.add_argument("--steps", type=int, default=20, help="optimiser steps when --epochs is unset")
+    parser.add_argument("--epochs", type=int, default=None, help="full passes over the samples")
+    parser.add_argument("--batch-size", type=int, default=4)
+    parser.add_argument("--lr", type=float, default=1e-4)
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--device", type=str, default="cpu")
+    parser.add_argument("--log-every", type=int, default=50)
+    parser.add_argument("--out", type=Path, default=ROOT / "outputs" / "gauge_train_small")
+    args = parser.parse_args()
+
+    config = TrainConfig(checkpoint=CHECKPOINT, output_dir=args.out,
+                         pairs=() if args.cache_dir is not None else read_pairs(args.limit),
+                         steps=args.steps, epochs=args.epochs,
+                         batch_size=args.batch_size, learning_rate=args.lr,
+                         device=args.device, seed=args.seed,
+                         cache_dir=args.cache_dir, log_every=args.log_every)
+
+    if args.cache_dir is not None:
+        summary = train(config)
+    else:
+        summary = train(config, dataset=MazeDataset(),
+                        adapter=NeuralIRISAdapter(crop_m=2.0, patch_size=128, device="cpu"))
 
     print("samples kept %d, rejected %d" % (summary["samples"], len(summary["rejected"])))
+    print("device %s, epochs %s, steps %d (%d per epoch)"
+          % (summary["device"], summary["epochs_requested"], summary["total_steps"],
+             summary["steps_per_epoch"]))
     print("lambda_max %.4f" % summary["lambda_max"])
     print("loss first/last %.6f / %.6f"
           % (summary["steps"][0]["loss"], summary["steps"][-1]["loss"]))

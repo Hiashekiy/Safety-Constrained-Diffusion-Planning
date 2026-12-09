@@ -121,10 +121,12 @@ def build_gauge_sample(mid: int, traj_index: int, dataset=None, adapter=None,
     )
 
 
-def save_sample(sample: GaugePolygonSample, path: str | Path) -> Path:
+def save_sample(sample: GaugePolygonSample, path: str | Path,
+                compressed: bool = True) -> Path:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    np.savez_compressed(
+    saver = np.savez_compressed if compressed else np.savez
+    saver(
         path,
         occupancy=sample.occupancy,
         blocked=sample.blocked,

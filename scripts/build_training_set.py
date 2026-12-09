@@ -5,8 +5,14 @@ sample exactly as training does, and reports how many samples survive, why the
 others are rejected, the largest halfspace count and the memory the retained
 samples occupy.
 
+With `--cache-dir` every accepted sample is written to disk as one uncompressed
+`.npz`, and `cache_meta.json` records the `lambda_max` calibrated over the whole
+set, so `scripts/train_gauge.py` can train from the cache without rebuilding the
+48-minute preprocessing. `--resume` reuses what is already in the cache.
+
     & $py scripts\build_training_set.py --limit 20
     & $py scripts\build_training_set.py --out outputs\training_set_report.json
+    & $py scripts\build_training_set.py --cache-dir outputs\sample_cache --resume
 """
 
 from __future__ import annotations
@@ -25,7 +31,11 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from safety_diffusion.data import InvalidMapPairError, MazeDataset
-from safety_diffusion.data.gauge_dataset import build_gauge_sample
+from safety_diffusion.data.gauge_dataset import build_gauge_sample, load_sample
+from safety_diffusion.data.sample_cache import (
+    read_meta, sample_path, save_cached_sample, write_meta,
+)
+from safety_diffusion.gauge import calibrate_lambda_max, gauge_values
 from safety_diffusion.geometry.regions import RegionValidityError
 from safety_diffusion.sampling import NeuralIRISAdapter
 from safety_diffusion.sampling.neural_iris_adapter import NeuralIRISError
@@ -66,20 +76,46 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--limit", type=int, default=None, help="only build the first N pairs")
     parser.add_argument("--out", type=Path, default=None, help="write the report as JSON")
+    parser.add_argument("--cache-dir", type=Path, default=None,
+                        help="store every accepted sample as an .npz plus cache_meta.json")
+    parser.add_argument("--resume", action="store_true",
+                        help="reuse the samples and rejections already in --cache-dir")
     parser.add_argument("--progress-every", type=int, default=50)
     args = parser.parse_args()
+
+    if args.resume and args.cache_dir is None:
+        parser.error("--resume needs --cache-dir")
 
     pairs = read_pairs(args.limit)
     dataset = MazeDataset()
     adapter = NeuralIRISAdapter(crop_m=2.0, patch_size=128, device="cpu")
 
+    previous = read_meta(args.cache_dir) if (args.cache_dir is not None and args.resume) else {}
+    known_rejected = {(int(entry["mid"]), int(entry["traj"])): entry
+                      for entry in previous.get("rejected", [])}
+
     reasons: Counter[str] = Counter()
     rejected: list[dict] = []
+    kept_pairs: list[list[int]] = []
     kept_bytes = 0
     kept = 0
+    reused = 0
     max_edges = 0
     edge_histogram: Counter[int] = Counter()
+    gauge_parts: list[np.ndarray] = []
     started = time.time()
+
+    def record_kept(sample, mid: int, k: int) -> None:
+        nonlocal kept, kept_bytes, max_edges
+        kept += 1
+        kept_pairs.append([int(mid), int(k)])
+        kept_bytes += sample_bytes(sample)
+        edges = int(sample.A.shape[1])
+        max_edges = max(max_edges, edges)
+        edge_histogram[edges] += 1
+        gauge_parts.append(np.asarray(
+            gauge_values(sample.gt_trajectory, sample.centre, sample.A, sample.bias, sample.mask),
+            dtype=np.float64).ravel())
 
     def build_report(complete: bool) -> dict:
         elapsed = time.time() - started
@@ -88,6 +124,7 @@ def main() -> int:
             "pairs_total": len(pairs),
             "complete": complete,
             "kept": kept,
+            "reused_from_cache": reused,
             "rejected": len(rejected),
             "rejection_reasons": dict(reasons),
             "max_halfspaces": max_edges,
@@ -105,9 +142,42 @@ def main() -> int:
         args.out.write_text(json.dumps({"report": build_report(complete), "rejected": rejected},
                                        indent=2, ensure_ascii=False), encoding="utf-8")
 
+    def write_cache(complete: bool) -> None:
+        if args.cache_dir is None or not gauge_parts:
+            return
+        values = np.concatenate(gauge_parts)
+        meta = {
+            "complete": complete,
+            "lambda_max": float(calibrate_lambda_max(values)),
+            "lambda_quantile": 0.99,
+            "lambda_relative_shrink": 0.01,
+            "gauge_values": int(values.size),
+            "samples": kept,
+            "pairs": kept_pairs,
+            "rejected": rejected,
+            "max_halfspaces": max_edges,
+            "report": build_report(complete),
+        }
+        write_meta(args.cache_dir, meta)
+
+    if args.cache_dir is not None:
+        args.cache_dir.mkdir(parents=True, exist_ok=True)
+
     for index, (mid, k) in enumerate(pairs, start=1):
         if index % CACHE_RESET_EVERY == 0:
             dataset.resolver.clear_cache()
+
+        cached_path = None if args.cache_dir is None else sample_path(args.cache_dir, mid, k)
+        if cached_path is not None and args.resume and cached_path.is_file():
+            reused += 1
+            record_kept(load_sample(cached_path), mid, k)
+            continue
+        if args.resume and (int(mid), int(k)) in known_rejected:
+            entry = known_rejected[(int(mid), int(k))]
+            reasons[entry["reason"]] += 1
+            rejected.append(entry)
+            continue
+
         try:
             sample = build_gauge_sample(mid, k, dataset=dataset, adapter=adapter)
         except InvalidMapPairError as exc:
@@ -133,23 +203,27 @@ def main() -> int:
                              "detail": f"{int((~sample.valid_mask).sum())} GT points outside"})
             continue
 
-        kept += 1
-        kept_bytes += sample_bytes(sample)
-        edges = int(sample.A.shape[1])
-        max_edges = max(max_edges, edges)
-        edge_histogram[edges] += 1
+        if args.cache_dir is not None:
+            save_cached_sample(sample, args.cache_dir, mid, k)
+        record_kept(sample, mid, k)
 
         if args.progress_every and index % args.progress_every == 0:
             elapsed = time.time() - started
             print("  %5d/%d  kept %5d  rejected %5d  %.1f s  %.2f s/sample"
                   % (index, len(pairs), kept, index - kept, elapsed, elapsed / index), flush=True)
             write_report(complete=False)
+            write_cache(complete=False)
 
     report = build_report(complete=True)
+    if gauge_parts:
+        report["lambda_max"] = float(calibrate_lambda_max(np.concatenate(gauge_parts)))
     print(json.dumps(report, indent=2, ensure_ascii=False))
     write_report(complete=True)
+    write_cache(complete=True)
     if args.out is not None:
         print("wrote", args.out)
+    if args.cache_dir is not None:
+        print("cache written to", args.cache_dir, "lambda_max", report.get("lambda_max"))
     return 0
 
 

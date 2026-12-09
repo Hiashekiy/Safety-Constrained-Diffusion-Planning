@@ -11,13 +11,17 @@ Samples do not share a halfspace count: Neural-IRIS returns one separating
 halfspace per obstacle boundary pixel, so `M` differs between maps and between
 regions. `collate_samples` therefore pads every sample to the batch maximum with
 `A = 0`, `bias = 0`, `mask = False`, which the Polygon Encoder and the Gauge
-maps already ignore, and `train` iterates mini-batches instead of feeding the
-whole dataset at once.
+maps already ignore.
+
+With `cache_dir` the samples are read lazily from disk, one mini-batch at a
+time, so a full run neither rebuilds the 48-minute preprocessing nor holds every
+sample in memory.
 """
 
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
@@ -26,8 +30,9 @@ import numpy as np
 import torch
 
 from ..data.gauge_dataset import GaugePolygonSample, build_gauge_sample
+from ..data.sample_cache import CachedSamples
 from ..data.traj_map import InvalidMapPairError
-from ..gauge.mapping import gauge_values
+from ..gauge.mapping import MAX_AMPLIFICATION, gauge_values
 from ..gauge.schedule import NUM_TIMESTEPS, calibrate_lambda_max, diffusion_schedule
 from ..geometry.regions import RegionValidityError
 from ..models.gauge_policy import GaugeDiPPERPolicy
@@ -43,6 +48,7 @@ class TrainConfig:
     output_dir: str | Path
     pairs: Sequence[tuple[int, int]] = ()
     steps: int = 1
+    epochs: Optional[int] = None
     batch_size: int = 1
     learning_rate: float = 1e-4
     num_timesteps: int = NUM_TIMESTEPS
@@ -50,6 +56,9 @@ class TrainConfig:
     seed: int = 0
     lambda_max: Optional[float] = None
     lambda_scale: float = 1.0
+    cache_dir: Optional[str | Path] = None
+    log_every: int = 50
+    min_margin: float = 1.0 / MAX_AMPLIFICATION
 
 
 def collate_samples(samples: Sequence[GaugePolygonSample]) -> Dict[str, np.ndarray]:
@@ -165,7 +174,11 @@ def build_training_samples(pairs: Sequence[tuple[int, int]], dataset=None, adapt
 
 def train(config: TrainConfig, dataset=None, adapter=None,
           samples: Optional[Sequence[GaugePolygonSample]] = None) -> Dict[str, Any]:
-    """Run the minimal training loop over mini-batches and save the side branch."""
+    """Run the training loop over mini-batches and save the side branch.
+
+    Sources, in priority order: `config.cache_dir` (lazy disk cache),
+    `samples` (already built), then `config.pairs` (build on the fly).
+    """
     rng = np.random.default_rng(config.seed)
     torch.manual_seed(config.seed)
     device = config.device
@@ -178,23 +191,52 @@ def train(config: TrainConfig, dataset=None, adapter=None,
         raise ValueError("batch_size must be at least 1")
 
     rejected: List[Dict[str, Any]] = []
-    if samples is None:
-        samples, rejected = build_training_samples(config.pairs, dataset=dataset,
-                                                   adapter=adapter, device=device)
-    else:
-        samples = list(samples)
-        invalid = [s for s in samples if not s.sample_valid]
+    cached: Optional[CachedSamples] = None
+    if config.cache_dir is not None:
+        cached = CachedSamples(config.cache_dir)
+        source: Any = cached
+    elif samples is not None:
+        source = list(samples)
+        invalid = [s for s in source if not s.sample_valid]
         if invalid:
             raise ValueError(f"{len(invalid)} supplied samples have GT points outside their regions")
-    if not samples:
+    else:
+        source, rejected = build_training_samples(config.pairs, dataset=dataset,
+                                                   adapter=adapter, device=device)
+    total = len(source)
+    if total == 0:
         raise RuntimeError(f"no valid training sample; rejected {len(rejected)}: {rejected[:3]}")
 
+    # A GT point closer to its region boundary than 1 / MAX_AMPLIFICATION cannot be
+    # inverse-mapped at lambda = 1: the latent label would be stretched by more than
+    # MAX_AMPLIFICATION and build_gauge_step would refuse the step. Such samples are
+    # excluded here and reported, never trained on with a clipped label.
+    usable: List[int] = []
+    excluded: List[Dict[str, Any]] = []
+    for index in range(total):
+        sample = source[index]
+        margin = float(1.0 - gauge_values(sample.gt_trajectory, sample.centre, sample.A,
+                                          sample.bias, sample.mask).max())
+        if margin < float(config.min_margin):
+            excluded.append({"index": index, "min_margin": margin})
+        else:
+            usable.append(index)
+    if not usable:
+        raise RuntimeError(
+            f"every sample has a GT margin below {config.min_margin}: "
+            f"excluded {len(excluded)}")
+    usable_array = np.asarray(usable, dtype=np.int64)
+    usable_count = int(usable_array.size)
+
     lambda_max = config.lambda_max
+    if lambda_max is None and cached is not None:
+        lambda_max = cached.lambda_max
     if lambda_max is None:
-        values = [gauge_values(s.gt_trajectory, s.centre, s.A, s.bias, s.mask) for s in samples]
+        values = [gauge_values(s.gt_trajectory, s.centre, s.A, s.bias, s.mask) for s in source]
         lambda_max = calibrate_lambda_max(np.concatenate(values)) * config.lambda_scale
 
     policy = GaugeDiPPERPolicy.from_checkpoint(config.checkpoint, device=device)
+    policy.to(device)
     policy.freeze_base()
     policy.train()
     trainable = list(policy.trainable_parameters())
@@ -203,39 +245,84 @@ def train(config: TrainConfig, dataset=None, adapter=None,
     base_before = _fingerprint(policy.base)
     side_before = [parameter.detach().clone() for parameter in trainable]
 
-    order = np.arange(len(samples))
-    history: List[Dict[str, Any]] = []
-    for step_index in range(int(config.steps)):
-        if int(config.batch_size) >= len(samples):
-            chosen = order
-        else:
-            chosen = rng.choice(order, size=int(config.batch_size), replace=False)
-        batch = collate_samples([samples[int(i)] for i in chosen])
-        stats = train_step(policy, optimizer, batch, float(lambda_max), alphas_cumprod, rng,
-                           device=device)
-        stats["step"] = step_index
-        stats["batch"] = [int(i) for i in chosen]
-        history.append(stats)
+    per_epoch = max(1, math.ceil(usable_count / int(config.batch_size)))
+    total_steps = int(config.epochs) * per_epoch if config.epochs else int(config.steps)
 
     output_dir = Path(config.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     side_path = output_dir / "gauge_side_branch.pt"
-    policy.save_side_branch(side_path, lambda_max=float(lambda_max))
-    base_after = _fingerprint(policy.base)
-    summary = {
-        "lambda_max": float(lambda_max),
-        "samples": len(samples),
-        "batch_size": int(config.batch_size),
-        "rejected": rejected,
-        "steps": history,
-        "frozen_base": True,
-        "base_fingerprint_before": base_before,
-        "base_fingerprint_after": base_after,
-        "base_unchanged": base_before == base_after,
-        "side_param_delta_l2": _side_delta(trainable, side_before),
-        "side_branch": str(side_path),
-        "parameter_counts": policy.parameter_counts(),
-    }
-    (output_dir / "train_summary.json").write_text(
-        json.dumps(summary, indent=2, default=str), encoding="utf-8")
-    return summary
+    history: List[Dict[str, Any]] = []
+    step_index = 0
+    epoch = 0
+
+    def snapshot(complete: bool) -> Dict[str, Any]:
+        base_after = _fingerprint(policy.base)
+        return {
+            "lambda_max": float(lambda_max),
+            "cache_dir": None if config.cache_dir is None else str(config.cache_dir),
+            "epochs_requested": None if config.epochs is None else int(config.epochs),
+            "samples": usable_count,
+            "samples_available": total,
+            "min_margin": float(config.min_margin),
+            "excluded_low_margin": excluded,
+            "batch_size": int(config.batch_size),
+            "steps_per_epoch": per_epoch,
+            "total_steps": total_steps,
+            "step": step_index,
+            "epoch": epoch,
+            "complete": complete,
+            "rejected": rejected,
+            "steps": history,
+            "frozen_base": True,
+            "base_fingerprint_before": base_before,
+            "base_fingerprint_after": base_after,
+            "base_unchanged": base_before == base_after,
+            "side_param_delta_l2": _side_delta(trainable, side_before),
+            "side_branch": str(side_path),
+            "device": device,
+            "cuda_peak_memory_mb": (round(torch.cuda.max_memory_allocated() / (1024 ** 2), 1)
+                                    if str(device).startswith("cuda") else None),
+            "parameter_counts": policy.parameter_counts(),
+        }
+
+    def save(complete: bool) -> None:
+        policy.save_side_branch(side_path, lambda_max=float(lambda_max))
+        (output_dir / "train_summary.json").write_text(
+            json.dumps(snapshot(complete), indent=2, default=str), encoding="utf-8")
+
+    while step_index < total_steps:
+        if config.epochs:
+            # one epoch is one full pass: every sample is used exactly once, so the
+            # tail mini-batch may be shorter than batch_size
+            order = rng.permutation(usable_count)
+            batches = [usable_array[order[start:start + int(config.batch_size)]]
+                       for start in range(0, usable_count, int(config.batch_size))]
+        else:
+            # step mode draws full-size mini-batches without replacement
+            picks = rng.choice(usable_count, size=min(int(config.batch_size), usable_count),
+                               replace=False)
+            batches = [usable_array[picks]]
+        for chosen in batches:
+            if step_index >= total_steps:
+                break
+            batch = collate_samples([source[int(i)] for i in chosen])
+            stats = train_step(policy, optimizer, batch, float(lambda_max), alphas_cumprod, rng,
+                               device=device)
+            stats["step"] = step_index
+            stats["epoch"] = epoch
+            stats["batch"] = [int(i) for i in chosen]
+            history.append(stats)
+            step_index += 1
+            if config.log_every and step_index % int(config.log_every) == 0:
+                recent = history[-int(config.log_every):]
+                print("  epoch %3d  step %6d/%d  loss %.6f (mean %.6f)  grad %.6f"
+                      % (epoch, step_index, total_steps, stats["loss"],
+                         float(np.mean([s["loss"] for s in recent])), stats["grad_norm"]),
+                      flush=True)
+                save(complete=False)
+        if config.epochs:
+            epoch += 1
+            save(complete=False)
+
+    save(complete=True)
+    return snapshot(complete=True)
