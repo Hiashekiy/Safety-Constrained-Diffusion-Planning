@@ -1,10 +1,10 @@
 """Oracle check of the sampling loop wiring, independent of network weights.
 
-The fake policy reads the current latent back out of the Gauge-warped network
-input and returns the noise that maps the fixed clean latent of the GT
-trajectory onto it. A correct loop therefore reproduces the GT trajectory
-exactly; any wrong lambda index, wrong map argument or wrong noise algebra
-shows up as an error of order metres.
+The fake policy reads the current latent back out of the Gauge-mapped network
+input `x_t = F_{P,1}(z_t)` and returns the noise that maps the fixed clean
+latent of the GT trajectory onto it. A correct loop therefore reproduces the GT
+trajectory exactly; a wrong map argument or wrong noise algebra shows up as an
+error of order metres.
 """
 
 from __future__ import annotations
@@ -19,10 +19,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from safety_diffusion.data import MazeDataset
-from safety_diffusion.gauge import (calibrate_lambda_max, diffusion_schedule,
+from safety_diffusion.gauge import (CONSTRAINED_LAMBDA, diffusion_schedule,
                                     gauge_values, inverse_map)
-from safety_diffusion.gauge.mapping import MAX_AMPLIFICATION
-from safety_diffusion.gauge.schedule import lambda_of
 from safety_diffusion.sampling import NeuralIRISAdapter, fixed_count_stations
 from safety_diffusion.sampling.regions import regions_from_guide, regions_to_unit_box
 from safety_diffusion.training import GaugeSampler
@@ -31,30 +29,26 @@ from safety_diffusion.training import GaugeSampler
 class OraclePolicy:
     """Returns the noise that would produce a fixed clean trajectory."""
 
-    def __init__(self, target: np.ndarray, regions, lambda_max: float,
-                 alphas_cumprod: np.ndarray):
+    def __init__(self, target: np.ndarray, regions, alphas_cumprod: np.ndarray):
         self.target = target            # (1, 180, 2) unit box
         self.regions = regions
-        self.lambda_max = lambda_max
         self.alphas = alphas_cumprod
 
     def encode_obs(self, image, start, goal):  # pragma: no cover - unused
         return torch.zeros(image.shape[0], 516)
 
     def __call__(self, sample, timestep, obs_cond=None, region_A=None, region_bias=None,
-                 region_centre=None, region_mask=None, gauge_scale_code=None,
-                 polygon_gate=0.0, **kwargs):
+                 region_centre=None, region_mask=None, polygon_gate=0.0, **kwargs):
         t = int(timestep[0])
-        n = 99 - t
-        latent = sample.detach().numpy().astype(np.float64)
         alpha = float(self.alphas[t])
         A, bias, centre, mask = self.regions
+        latent = sample.detach().numpy().astype(np.float64)
         if polygon_gate > 0.0:
-            lam = lambda_of(n, self.lambda_max)
-            latent = inverse_map(latent, centre, A, bias, lam, mask, strict=False,
-                                 max_amplification=np.inf)[0]
-            target = inverse_map(self.target, centre, A, bias, lam, mask, strict=False,
-                                 max_amplification=np.inf)[0]
+            # the constrained phase feeds the network x_t = F_{P,1}(z_t)
+            latent = inverse_map(latent, centre, A, bias, CONSTRAINED_LAMBDA, mask,
+                                 strict=False, max_amplification=np.inf)[0]
+            target = inverse_map(self.target, centre, A, bias, CONSTRAINED_LAMBDA, mask,
+                                 strict=False, max_amplification=np.inf)[0]
         else:
             target = self.target
         eps = (latent - np.sqrt(alpha) * target) / np.sqrt(1.0 - alpha)
@@ -76,14 +70,12 @@ def main() -> int:
     gt_unit = (np.asarray(traj_m) + 5.0) / 5.0 - 1.0
     target = fixed_count_stations(gt_unit, 180)
     g = gauge_values(target, centre, A, bias, mask)
-    lambda_max = calibrate_lambda_max(g)
-    print("lambda_max %.3f, gt gauge max %.4f, copied %d" %
-          (lambda_max, float(g.max()), seq.diagnostics["copied_regions"]))
+    print("gt gauge max %.4f, copied %d" % (float(g.max()), seq.diagnostics["copied_regions"]))
 
     alphas = diffusion_schedule()["alphas_cumprod"]
     regions = (A[None], bias[None], centre[None], mask[None])
-    policy = OraclePolicy(target[None], regions, lambda_max, alphas)
-    sampler = GaugeSampler(policy, lambda_max, alphas_cumprod=alphas, device=device)
+    policy = OraclePolicy(target[None], regions, alphas)
+    sampler = GaugeSampler(policy, alphas_cumprod=alphas, device=device)
 
     def provider(guide_unit, device_name):
         return regions

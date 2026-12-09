@@ -11,7 +11,8 @@ from safety_diffusion.data.sample_cache import (
     CachedSamples, list_cached_samples, read_meta, sample_path, save_cached_sample, write_meta,
 )
 from safety_diffusion.data.gauge_dataset import GaugePolygonSample
-from safety_diffusion.gauge import calibrate_lambda_max, diffusion_schedule, gauge_values
+from safety_diffusion.gauge import (CONSTRAINED_LAMBDA, GUIDANCE_STEPS, diffusion_schedule,
+                                    gauge_values)
 from safety_diffusion.models import GaugeDiPPERPolicy
 from safety_diffusion.training import TrainConfig, train
 from safety_diffusion.training.noise_step import build_gauge_step
@@ -56,8 +57,8 @@ def test_list_cached_samples_is_sorted_and_ignores_other_files(tmp_path):
 
 def test_meta_round_trip(tmp_path):
     assert read_meta(tmp_path) == {}
-    write_meta(tmp_path, {"lambda_max": 55.5, "samples": 3})
-    assert read_meta(tmp_path) == {"lambda_max": 55.5, "samples": 3}
+    write_meta(tmp_path, {"samples": 3, "complete": True})
+    assert read_meta(tmp_path) == {"samples": 3, "complete": True}
 
 
 def test_cached_samples_are_only_read_when_indexed(tmp_path, monkeypatch):
@@ -79,11 +80,14 @@ def test_cached_samples_are_only_read_when_indexed(tmp_path, monkeypatch):
     assert reads[0].endswith("maze_0_traj_1.npz")
 
 
-def test_cached_samples_expose_the_calibrated_lambda_max(tmp_path):
+def test_cached_samples_expose_the_build_metadata(tmp_path):
     _cache(tmp_path)
-    assert CachedSamples(tmp_path).lambda_max is None
-    write_meta(tmp_path, {"lambda_max": 61.25})
-    assert CachedSamples(tmp_path).lambda_max == pytest.approx(61.25)
+    assert CachedSamples(tmp_path).meta == {}
+    write_meta(tmp_path, {"samples": 3, "max_halfspaces": 7})
+    cached = CachedSamples(tmp_path)
+    assert cached.meta["samples"] == 3
+    assert cached.meta["max_halfspaces"] == 7
+    assert not hasattr(cached, "lambda_max")
 
 
 def test_empty_cache_directory_is_rejected(tmp_path):
@@ -91,9 +95,9 @@ def test_empty_cache_directory_is_rejected(tmp_path):
         CachedSamples(tmp_path)
 
 
-def test_train_reads_samples_and_lambda_max_from_the_cache(tmp_path, monkeypatch):
+def test_train_reads_samples_from_the_cache(tmp_path, monkeypatch):
     cache_dir = _cache(tmp_path / "cache")
-    write_meta(cache_dir, {"lambda_max": 42.0, "samples": 3})
+    write_meta(cache_dir, {"samples": 3})
 
     def _from_checkpoint(cls, checkpoint, device="cpu", side_checkpoint=None, **kwargs):
         return cls(FakeBasePolicy(), scales=FAKE_SCALES)
@@ -105,7 +109,9 @@ def test_train_reads_samples_and_lambda_max_from_the_cache(tmp_path, monkeypatch
                                 cache_dir=cache_dir, device="cpu", log_every=0))
 
     assert summary["samples"] == 3
-    assert summary["lambda_max"] == pytest.approx(42.0)
+    assert summary["schedule"]["guidance_steps"] == GUIDANCE_STEPS
+    assert summary["constrained_lambda"] == CONSTRAINED_LAMBDA
+    assert "lambda_max" not in summary
     assert summary["cache_dir"] == str(cache_dir)
     assert summary["epochs_requested"] == 1
     assert summary["steps_per_epoch"] == 2
@@ -117,8 +123,10 @@ def test_train_reads_samples_and_lambda_max_from_the_cache(tmp_path, monkeypatch
     assert (out / "train_summary.json").is_file()
 
 
-def test_train_recalibrates_lambda_max_when_the_cache_has_none(tmp_path, monkeypatch):
+def test_a_stale_lambda_max_in_the_meta_is_ignored(tmp_path, monkeypatch):
+    """A cache built for the old time-varying schedule must not leak its lambda."""
     cache_dir = _cache(tmp_path / "cache", edges=(4, 4))
+    write_meta(cache_dir, {"lambda_max": 42.0, "samples": 2})
 
     def _from_checkpoint(cls, checkpoint, device="cpu", side_checkpoint=None, **kwargs):
         return cls(FakeBasePolicy(), scales=FAKE_SCALES)
@@ -127,17 +135,13 @@ def test_train_recalibrates_lambda_max_when_the_cache_has_none(tmp_path, monkeyp
 
     summary = train(TrainConfig(checkpoint="unused", output_dir=tmp_path / "run", steps=1,
                                 batch_size=2, cache_dir=cache_dir, device="cpu", log_every=0))
-    cached = CachedSamples(cache_dir)
-    expected = calibrate_lambda_max(np.concatenate([
-        gauge_values(s.gt_trajectory, s.centre, s.A, s.bias, s.mask)
-        for s in (cached[i] for i in range(len(cached)))]))
-    assert np.isfinite(summary["lambda_max"])
-    assert summary["lambda_max"] == pytest.approx(expected)
+    assert summary["samples"] == 2
+    assert "lambda_max" not in summary
+    assert summary["constrained_lambda"] == CONSTRAINED_LAMBDA
 
 
 def test_epochs_cover_every_sample_of_the_cache(tmp_path, monkeypatch):
     cache_dir = _cache(tmp_path / "cache", edges=(4, 4, 4, 4, 4))
-    write_meta(cache_dir, {"lambda_max": 10.0})
 
     def _from_checkpoint(cls, checkpoint, device="cpu", side_checkpoint=None, **kwargs):
         return cls(FakeBasePolicy(), scales=FAKE_SCALES)
@@ -182,7 +186,7 @@ def test_a_tight_margin_sample_breaks_the_lambda_one_step():
     alphas = diffusion_schedule(100)["alphas_cumprod"]
     with pytest.raises(FloatingPointError):
         build_gauge_step(tight.gt_trajectory[None], tight.A[None], tight.bias[None],
-                         tight.centre[None], tight.mask[None], np.array([0]), 8.0, alphas,
+                         tight.centre[None], tight.mask[None], np.array([0]), alphas,
                          rng=np.random.default_rng(0))
 
 
@@ -190,7 +194,6 @@ def test_train_excludes_samples_below_the_margin_threshold(tmp_path, monkeypatch
     cache_dir = tmp_path / "cache"
     save_cached_sample(_sample(4), cache_dir, 0, 0)
     save_cached_sample(_tight_sample(1.0e-4), cache_dir, 0, 1)
-    write_meta(cache_dir, {"lambda_max": 10.0})
 
     def _from_checkpoint(cls, checkpoint, device="cpu", side_checkpoint=None, **kwargs):
         return cls(FakeBasePolicy(), scales=FAKE_SCALES)
@@ -210,7 +213,6 @@ def test_train_excludes_samples_below_the_margin_threshold(tmp_path, monkeypatch
 def test_train_keeps_a_sample_exactly_at_the_threshold(tmp_path, monkeypatch):
     cache_dir = tmp_path / "cache"
     save_cached_sample(_tight_sample(1.0e-3), cache_dir, 0, 0)
-    write_meta(cache_dir, {"lambda_max": 10.0})
 
     def _from_checkpoint(cls, checkpoint, device="cpu", side_checkpoint=None, **kwargs):
         return cls(FakeBasePolicy(), scales=FAKE_SCALES)
@@ -226,7 +228,6 @@ def test_train_keeps_a_sample_exactly_at_the_threshold(tmp_path, monkeypatch):
 def test_train_refuses_a_cache_where_every_sample_is_too_tight(tmp_path, monkeypatch):
     cache_dir = tmp_path / "cache"
     save_cached_sample(_tight_sample(1.0e-4), cache_dir, 0, 0)
-    write_meta(cache_dir, {"lambda_max": 10.0})
 
     def _from_checkpoint(cls, checkpoint, device="cpu", side_checkpoint=None, **kwargs):
         return cls(FakeBasePolicy(), scales=FAKE_SCALES)

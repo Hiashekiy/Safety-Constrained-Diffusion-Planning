@@ -4,8 +4,7 @@
     & $py scripts\train_gauge.py --cache-dir outputs\sample_cache --device cuda --epochs 100
 
 Without `--cache-dir` the samples are built on the fly from the pairing table.
-With it the samples are read lazily from disk, one mini-batch at a time, and the
-`lambda_max` calibrated over the whole set comes from `cache_meta.json`.
+With it the samples are read lazily from disk, one mini-batch at a time.
 
 Reports the noise MSE per step, the gradient norm of the side branch, how far
 the side-branch parameters moved, and a checksum proving the frozen DiPPeR
@@ -72,7 +71,7 @@ def main() -> int:
     print("device %s, epochs %s, steps %d (%d per epoch)"
           % (summary["device"], summary["epochs_requested"], summary["total_steps"],
              summary["steps_per_epoch"]))
-    print("lambda_max %.4f" % summary["lambda_max"])
+    print("schedule %s" % json.dumps(summary["schedule"]))
     print("loss first/last %.6f / %.6f"
           % (summary["steps"][0]["loss"], summary["steps"][-1]["loss"]))
     print("grad norm first/last %.6f / %.6f"

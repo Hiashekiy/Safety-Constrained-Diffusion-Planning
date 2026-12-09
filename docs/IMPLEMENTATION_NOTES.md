@@ -12,12 +12,12 @@
 | §4 Gauge 函数 | `gauge/mapping.py` | $g_i(v)=\max_j a_{ij}^{\top}v/d_{ij}$，$d_{ij}=b_{ij}-a_{ij}^{\top}c_i$ |
 | §4 正映射 | `gauge/mapping.py: forward_map` | $F_{P,\lambda}(z)=c+(z-c)/(1+g(z-c)/\lambda)$ |
 | §4 逆映射 | `gauge/mapping.py: inverse_map` | $F^{-1}_{P,\lambda}(x)=c+\lambda/(\lambda-g(x-c))\,(x-c)$ |
-| §5 调度 | `gauge/schedule.py` | $S(u)=6u^5-15u^4+10u^3$，$\lambda(n)=\lambda_{\max}^{1-m_P(n)}$，$n<10$ 时为恒等 |
-| §5 尺度编码 | `gauge/schedule.py: gauge_scale_code` | $[\ell_\lambda,a_\lambda]$，$\ell_\lambda=\log\lambda/\log\lambda_{\max}$ |
+| §5 调度 | `gauge/schedule.py` | 两阶段：$n<20$（$t=99\to80$）时 $\lambda=+\infty$、$m_P=0$；$n\ge20$（$t=79\to0$）时 $\lambda=1$、$m_P=1$ |
+| §5 尺度编码 | 已删除 | 尺度固定为 $\lambda=1$：Gauge Scale Encoder、时变融合模块与 `gauge_scale_code` 一并删除 |
 | §8 区域编码 | `models/polygon_encoder.py` | 边特征 $[a_x,a_y,d]$，共享 MLP $3\to64\to128$，masked mean/max 后拼中心 |
 | §9 多尺度调制 | `models/film.py`、`models/gauge_policy.py` | $h'=(1+m_P\gamma)\odot h+m_P\beta$，$\gamma,\beta$ 零初始化 |
-| §6 训练步 | `training/noise_step.py` | 逆映射 GT → 加噪 → 正映射得网络输入 |
-| §7 推理 | `training/inference.py` | 前 $10$ 步走原网络，$t=90$ 取 $\hat X_0$ 作引导，之后逐步切换坐标 |
+| §6 训练步 | `training/noise_step.py` | 固定 $z_0=F^{-1}_{P,1}(X_{GT})$ → 潜空间加噪 → 正映射得网络输入；只采样 $t\in\{0,\dots,79\}$ |
+| §7 推理 | `training/inference.py` | 前 $20$ 步走原网络，$t=80$ 取 $\hat X_0$ 建区域；后 $80$ 步固定 $\lambda=1$，只用正映射构造网络输入、潜变量按标准 DDPM 后验更新，循环结束后解码一次 |
 
 调制挂点用 `register_forward_hook` 改既有模块的输出，不改任何层定义：
 
@@ -37,8 +37,8 @@
 - 每个区域最多 $10$ 个半空间；交集 $89$ 个，面积中位 $1.8352\ \mathrm{m^2}$、最小 $1.2013\ \mathrm{m^2}$；
 - 中心到各边界的最小距离 $0.4786\ \mathrm{m}$；
 - GT 的 $g$：最小 $0.0071$、中位 $0.0705$、最大 $0.8085$，$180/180$ 个点 $\delta_i=1-g_i>0$；
-- $\lambda_{\max}=68.449$；正逆映射往返误差 $8.882\times10^{-16}$；
-- 尺度编码 $(n=0,10,50,89,99)$ 为 $(0,0),(1,1),(0.4881,1),(0,1),(0,1)$。
+- 约束阶段 $\lambda=1$；正逆映射往返误差 $8.882\times10^{-16}$；
+- 门控/$\lambda$ $(n=0,19,20,99)$ 为 $(0,+\infty),(0,+\infty),(1,1),(1,1)$。
 
 `tests/smoke_policy.py`：
 
@@ -58,9 +58,9 @@ $F^{-1}$ 只在 $g<\lambda$ 上有定义，$g\to\lambda^-$ 时放大系数 $\lam
 - 分母 $\lambda-g\le0$，或放大系数超过 `MAX_AMPLIFICATION=1e3` 的点原样保留；
 - 这些点计入 `GaugeStats.invalid_indices`，每步数量累加到采样日志的 `invalid_points`。
 
-训练用 GT 时不会触发（GT 的 $g$ 最大 $0.8085$，$\lambda$ 最小为 $1$）。
+训练用 GT 时不会触发（GT 的 $g$ 最大 $0.8085$，$\lambda$ 固定为 $1$）。
 
-采样环路不再容忍这种失败：每一步检查 `stats.valid`，默认 `on_inverse_failure="raise"` 抛出 `InverseMapFailure`（带 $t$、$\lambda$、无效点索引）；`"mark"` 只把失败样本标记为无效并把其轨迹置为 NaN，未转换的坐标不会进入下一阶段，也不会污染同批其它样本。
+采样环路不再容忍这种失败：约束阶段每一步检查端点逆映射的 `stats.valid`，默认 `on_inverse_failure="raise"` 抛出 `InverseMapFailure`（带 $t$、$\lambda$、无效点索引）；`"mark"` 只把失败样本标记为无效并把其轨迹置为 NaN，未转换的坐标不会进入下一阶段，也不会污染同批其它样本。循环内不再有轨迹级逆映射，因此不再有逐步的 `invalid_points`。
 
 ### 3.2 引导轨迹的区域修复
 
@@ -88,8 +88,8 @@ sample rejected: the guide trajectory produced no usable safe regions
 ## 3.4 训练工程闭环
 
 - `collate_samples` 把每个样本的半空间轴补齐到 Batch 最大值（`A=0`、`bias=0`、`mask=False`），因此不同地图、不同区域的边数可以同批；补齐行对 $g$ 与 Polygon Encoder 没有影响。
-- `train()` 按 `batch_size` 取小批量，不再一次性送入全部样本；只支持 $100$ 步扩散配置（`TrainConfig.num_timesteps` 与 `alphas_cumprod` 长度都会被校验），因为 Gauge 调度的 10/80/10 阶段是固定的。
-- 训练结束用 `policy.save_side_branch(path, lambda_max)` 保存分支权重与训练时的 `lambda_max`；`policy.load_side_branch(path)`（或 `from_checkpoint(..., side_checkpoint=...)`）严格校验缺失/多余参数、拒绝任何 `base.*` 条目，并验证原始权重未被改动。推理必须复用训练时的 `lambda_max`，演示脚本的 `--side-checkpoint` 会自动这样做。
+- `train()` 按 `batch_size` 取小批量，不再一次性送入全部样本；只支持 $100$ 步扩散配置（`TrainConfig.num_timesteps` 与 `alphas_cumprod` 长度都会被校验），因为 Gauge 调度的 20/80 两阶段是固定的。
+- 训练结束用 `policy.save_side_branch(path)` 保存分支权重；`policy.load_side_branch(path)`（或 `from_checkpoint(..., side_checkpoint=...)`）严格校验缺失/多余参数、拒绝任何 `base.*` 条目，并验证原始权重未被改动。尺度固定为 $\lambda=1$，因此权重文件不再携带 `lambda_max`，加载返回 `None`，推理不需要复用任何标定值。
 - 配对状态为 `unresolved` 或 `map_used` 上仍有撞墙点的样本，在 `build_gauge_sample` 中抛 `InvalidMapPairError`，不会进入训练集；`wall_hits` 现在把地图外的点直接计为碰撞，不再裁剪到边界。
 - 逆映射把非有限输入（NaN）纳入无效判定，`broadcast_lambda` 要求 $\lambda>0$ 或 $+\infty$。
 

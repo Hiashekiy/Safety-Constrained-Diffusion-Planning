@@ -2,16 +2,17 @@
 
 Building one sample costs a Neural-IRIS pass over 90 stations, so a full pass
 over the pairing table takes about 48 minutes. The cache stores every accepted
-sample as one uncompressed `.npz`, plus a `cache_meta.json` holding the
-`lambda_max` calibrated over the whole set, so training reads only the samples
-of the current mini-batch instead of holding all of them in memory.
+sample as one uncompressed `.npz`, plus a `cache_meta.json` describing the
+build, so training reads only the samples of the current mini-batch instead of
+holding all of them in memory. The Gauge scale is fixed at lambda = 1, so the
+cache carries no lambda metadata.
 """
 
 from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 
 from .gauge_dataset import GaugePolygonSample, load_sample, save_sample
 
@@ -61,8 +62,3 @@ class CachedSamples:
 
     def __getitem__(self, index: int) -> GaugePolygonSample:
         return load_sample(self.paths[int(index)])
-
-    @property
-    def lambda_max(self) -> Optional[float]:
-        value = self.meta.get("lambda_max")
-        return None if value is None else float(value)

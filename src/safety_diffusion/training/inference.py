@@ -1,20 +1,26 @@
-"""Gauge-coordinate sampling loop with a guide-then-region switch.
+"""Two-phase Gauge sampling: unconstrained guidance, then fixed-constraint diffusion.
 
-Reverse index `n = 99 - t`. Steps with `t > 90` (`n < 10`) run the plain base
-network in physical coordinates; at `t = 90` the predicted clean trajectory
-becomes the guide, the 90 stations and 180 regions are built from it, and every
-later step switches coordinates `X_t = F(z_t)`, predicts noise, rebuilds
-`X_0`, inverse-maps into the next stage's latent and re-noises.
+Reverse index `n = 99 - t`.
+
+* guidance, `n < GUIDANCE_STEPS`: the plain DiPPeR loop in physical coordinates
+  (`lambda = +inf`, the Gauge map is the identity, the Polygon-FiLM branch is off).
+  At the last guidance step the clean estimate becomes the guide and the regions
+  are built from it.
+* constrained diffusion, `n >= GUIDANCE_STEPS`: the latent stays in the Gauge
+  latent space and is advanced by the standard DDPM posterior. The Gauge map runs
+  once per step to build the network input `x_t = F_{P,1}(z_t)` and once at the end
+  to decode `X = F_{P,1}(z)`. Nothing is inverse-mapped or re-noised inside the
+  loop.
+
+The latent endpoints are `z_e = F^{-1}_{P,1}(x_e)` through the first and the last
+region and are enforced at every constrained step, so the decoded trajectory keeps
+the exact physical start and goal.
 
 Two modes are available and they never mix:
 
-* `"gauge"` requires a `region_provider`; from `t = 90` on the Gauge map and the
+* `"gauge"` requires a `region_provider`; from the switch on the Gauge map and the
   Polygon-FiLM branch are active.
 * `"baseline"` is the plain DiPPeR loop: no regions, no Gauge map, no FiLM.
-
-The start and goal are held exactly in physical coordinates. In the Gauge phase
-the latent endpoints are `F^{-1}_{P, lambda}(x_e)` for the first and last region,
-never the raw physical endpoint.
 """
 
 from __future__ import annotations
@@ -26,15 +32,14 @@ import numpy as np
 import torch
 
 from ..gauge.mapping import GaugeStats, forward_map, inverse_map
-from ..gauge.schedule import NUM_TIMESTEPS, gauge_scale_code, lambda_of, polygon_gate
+from ..gauge.schedule import CONSTRAINED_LAMBDA, GUIDANCE_STEPS, NUM_TIMESTEPS
 
 TRAJECTORY_LENGTH = 180
-GUIDANCE_STEPS = 10
 SAMPLING_MODES = ("gauge", "baseline")
 
 
 class InverseMapFailure(RuntimeError):
-    """Raised when the inverse Gauge map cannot map a candidate back to a latent."""
+    """Raised when the inverse Gauge map cannot map a point back to a latent."""
 
     def __init__(self, message: str, timestep: int, reverse_index: int, lam: float,
                  invalid_indices: List[Any], samples: List[int]):
@@ -61,14 +66,9 @@ class SamplingLog:
         if not self.steps:
             return {}
         latents = [s["latent_abs_max"] for s in self.steps]
-        denominators = [s["denominator_min"] for s in self.steps if s.get("denominator_min") is not None]
-        amplifications = [s["amplification_max"] for s in self.steps if s.get("amplification_max") is not None]
         return {
             "steps": len(self.steps),
             "latent_abs_max": float(max(latents)),
-            "denominator_min": float(min(denominators)) if denominators else None,
-            "amplification_max": float(max(amplifications)) if amplifications else None,
-            "invalid_points": int(sum(s.get("invalid_points", 0) for s in self.steps)),
             "inverse_failures": len(self.failures),
         }
 
@@ -79,7 +79,8 @@ RegionProvider = Callable[[np.ndarray, int], Tuple[np.ndarray, np.ndarray, np.nd
 class GaugeSampler:
     """Runs the 100-step reverse process of the Gauge-conditioned policy."""
 
-    def __init__(self, policy, lambda_max: float, alphas_cumprod: Optional[np.ndarray] = None,
+    def __init__(self, policy, alphas_cumprod: Optional[np.ndarray] = None,
+                 betas: Optional[np.ndarray] = None,
                  num_timesteps: int = NUM_TIMESTEPS, device: str = "cpu",
                  clip_latent: Optional[float] = None,
                  on_inverse_failure: str = "raise"):
@@ -87,11 +88,10 @@ class GaugeSampler:
             raise ValueError(f"unknown on_inverse_failure policy: {on_inverse_failure!r}")
         if int(num_timesteps) != NUM_TIMESTEPS:
             raise ValueError(
-                f"the Gauge schedule and its 10/80/10 phases are only defined for "
+                f"the Gauge schedule and its two phases are only defined for "
                 f"{NUM_TIMESTEPS} diffusion steps, got {num_timesteps}"
             )
         self.policy = policy
-        self.lambda_max = float(lambda_max)
         self.device = device
         self.num_timesteps = int(num_timesteps)
         self.clip_latent = clip_latent
@@ -105,6 +105,10 @@ class GaugeSampler:
             raise ValueError(
                 f"alphas_cumprod has {len(self.alphas_cumprod)} entries, expected {self.num_timesteps}"
             )
+        if betas is None:
+            previous = np.concatenate([[1.0], self.alphas_cumprod[:-1]])
+            betas = 1.0 - self.alphas_cumprod / previous
+        self.betas = np.asarray(betas, dtype=np.float64)
 
     # -- helpers -----------------------------------------------------------------
     def _alpha(self, t: int) -> float:
@@ -112,7 +116,7 @@ class GaugeSampler:
 
     def _policy_noise(self, sample: torch.Tensor, t: int, obs_cond: torch.Tensor,
                       regions: Optional[Tuple[torch.Tensor, ...]],
-                      code: np.ndarray, gate: float, side: bool) -> torch.Tensor:
+                      gate: float, side: bool) -> torch.Tensor:
         """Predict noise; `side=False` bypasses the Polygon-FiLM branch entirely."""
         timestep = torch.full((sample.shape[0],), int(t), dtype=torch.long, device=sample.device)
         with torch.no_grad():
@@ -124,7 +128,6 @@ class GaugeSampler:
             return self.policy(
                 sample=sample, timestep=timestep, obs_cond=obs_cond,
                 region_A=A, region_bias=bias, region_centre=centre, region_mask=mask,
-                gauge_scale_code=torch.as_tensor(code, dtype=sample.dtype, device=sample.device),
                 polygon_gate=gate,
             )
 
@@ -132,10 +135,23 @@ class GaugeSampler:
         alpha = self._alpha(t)
         return (latent - np.sqrt(1.0 - alpha) * eps) / np.sqrt(alpha)
 
-    def _renoise(self, x0: np.ndarray, t_next: int, rng: np.random.Generator) -> np.ndarray:
-        alpha_next = self._alpha(t_next)
-        xi = rng.standard_normal(size=x0.shape)
-        return np.sqrt(alpha_next) * x0 + np.sqrt(1.0 - alpha_next) * xi
+    def _ddpm_step(self, latent: np.ndarray, eps: np.ndarray, t: int,
+                   rng: np.random.Generator) -> np.ndarray:
+        """One DDPM posterior step: z_{t-1} from z_t and the predicted noise.
+
+        At `t = 0` the posterior has no variance and the step returns the clean
+        latent estimate itself.
+        """
+        beta = float(self.betas[int(t)])
+        alpha_t = 1.0 - beta
+        alpha_bar = self._alpha(t)
+        alpha_bar_prev = self._alpha(t - 1) if t > 0 else 1.0
+        x0 = self._x0_from_eps(latent, eps, t)
+        mean = (np.sqrt(alpha_bar_prev) * beta / (1.0 - alpha_bar)) * x0             + (np.sqrt(alpha_t) * (1.0 - alpha_bar_prev) / (1.0 - alpha_bar)) * latent
+        variance = beta * (1.0 - alpha_bar_prev) / (1.0 - alpha_bar)
+        if t == 0 or variance <= 0.0:
+            return mean
+        return mean + np.sqrt(variance) * rng.standard_normal(size=latent.shape)
 
     @staticmethod
     def _clamp_physical(array: np.ndarray, start: np.ndarray, goal: np.ndarray) -> np.ndarray:
@@ -146,32 +162,34 @@ class GaugeSampler:
         return array
 
     def _endpoint_latents(self, start: np.ndarray, goal: np.ndarray,
-                          regions_np: Tuple[np.ndarray, ...], lam: float
+                          regions_np: Tuple[np.ndarray, ...]
                           ) -> Tuple[np.ndarray, np.ndarray, GaugeStats, GaugeStats]:
-        """z_e = F^{-1}_{P, lambda}(x_e) through the first and the last region."""
+        """z_e = F^{-1}_{P,1}(x_e) through the first and the last region."""
         A, bias, centre, mask = regions_np
         z_start, stats_start = inverse_map(start[:, None, :], centre[:, 0:1], A[:, 0:1],
-                                           bias[:, 0:1], lam, mask[:, 0:1], strict=False)
+                                           bias[:, 0:1], CONSTRAINED_LAMBDA, mask[:, 0:1],
+                                           strict=False)
         z_goal, stats_goal = inverse_map(goal[:, None, :], centre[:, -1:], A[:, -1:],
-                                         bias[:, -1:], lam, mask[:, -1:], strict=False)
+                                         bias[:, -1:], CONSTRAINED_LAMBDA, mask[:, -1:],
+                                         strict=False)
         return z_start[:, 0], z_goal[:, 0], stats_start, stats_goal
 
     @staticmethod
     def _failed_samples(stats: GaugeStats) -> List[int]:
         return sorted({int(index[0]) for index in stats.invalid_indices})
 
-    def _handle_failure(self, log: SamplingLog, t: int, n: int, lam: float,
+    def _handle_failure(self, log: SamplingLog, t: int, n: int,
                         stats: GaugeStats, where: str) -> List[int]:
         samples = self._failed_samples(stats)
         log.record_failure({
-            "t": int(t), "n": int(n), "lambda": float(lam), "where": where,
+            "t": int(t), "n": int(n), "lambda": float(CONSTRAINED_LAMBDA), "where": where,
             "invalid_indices": stats.invalid_indices, "samples": samples,
         })
         if self.on_inverse_failure == "raise":
             raise InverseMapFailure(
-                f"inverse Gauge map failed at t={t} (n={n}, lambda={lam:.6g}) for samples "
-                f"{samples} at {where}; invalid points {stats.invalid_indices[:8]}",
-                timestep=t, reverse_index=n, lam=lam,
+                f"inverse Gauge map failed at t={t} (n={n}, lambda={CONSTRAINED_LAMBDA:.6g}) for "
+                f"samples {samples} at {where}; invalid points {stats.invalid_indices[:8]}",
+                timestep=t, reverse_index=n, lam=CONSTRAINED_LAMBDA,
                 invalid_indices=stats.invalid_indices, samples=samples,
             )
         return samples
@@ -229,7 +247,8 @@ class GaugeSampler:
         x0_hat = np.zeros_like(z)
         trajectory_steps: List[Dict[str, Any]] = []
         failed = np.zeros(batch, dtype=bool)
-        z_last_valid = z.copy()
+        endpoint_latents: Optional[Tuple[np.ndarray, np.ndarray]] = None
+        switch_t = self.num_timesteps - GUIDANCE_STEPS
 
         for t in range(self.num_timesteps - 1, -1, -1):
             n = (self.num_timesteps - 1) - t
@@ -237,12 +256,10 @@ class GaugeSampler:
             if self.clip_latent is not None:
                 z = np.clip(z, -self.clip_latent, self.clip_latent)
 
-            plain = mode == "baseline" or t > self.num_timesteps - 1 - GUIDANCE_STEPS
-            if plain:
+            if mode == "baseline" or n < GUIDANCE_STEPS:
                 # lambda = inf: the Gauge map is the identity, latent == physical.
                 z = self._clamp_physical(z, start_np, goal_np)
-                eps = self._policy_noise(self._tensor(z), t, obs_cond, None,
-                                         np.zeros((batch, 2)), 0.0, side=False)
+                eps = self._policy_noise(self._tensor(z), t, obs_cond, None, 0.0, side=False)
                 eps_np = eps.cpu().numpy().astype(np.float64)
                 x0_hat = self._clamp_physical(self._x0_from_eps(z, eps_np, t), start_np, goal_np)
                 entry["latent_abs_max"] = float(np.abs(z).max())
@@ -251,77 +268,66 @@ class GaugeSampler:
                         "t": int(t), "n": int(n), "stage": "guidance",
                         "lambda": float("inf"), "gate": 0.0, "x0_hat": x0_hat.copy(),
                     })
-                if mode == "gauge" and t == self.num_timesteps - GUIDANCE_STEPS:
+                if mode == "gauge" and t == switch_t:
                     guide = x0_hat.copy()
                     regions_np = region_provider(guide, self.device)
                     regions_t = tuple(torch.as_tensor(r, dtype=torch.float32, device=self.device)
                                       for r in regions_np)
                     entry["stage"] = "guide"
-                if t == 0:
+                elif t == 0:
                     entry["stage"] = "final"
                     log.record(entry)
                     break
-                z = self._clamp_physical(self._renoise(x0_hat, t - 1, rng), start_np, goal_np)
-                z_last_valid = z.copy()
+                z = self._ddpm_step(z, eps_np, t, rng)
                 log.record(entry)
                 continue
 
-            lam = lambda_of(n, self.lambda_max)
-            gate = polygon_gate(n)
-            code = np.array([gauge_scale_code(n, self.lambda_max)] * batch)
             A, bias, centre, mask = regions_np
-
             z_start, z_goal, stats_start, stats_goal = self._endpoint_latents(
-                start_np, goal_np, regions_np, lam)
+                start_np, goal_np, regions_np)
             for stats, where in ((stats_start, "start endpoint"), (stats_goal, "goal endpoint")):
                 if not stats.valid:
-                    for sample_index in self._handle_failure(log, t, n, lam, stats, where):
+                    for sample_index in self._handle_failure(log, t, n, stats, where):
                         failed[sample_index] = True
+            endpoint_latents = (z_start, z_goal)
             live = ~failed
             z = np.array(z, dtype=np.float64, copy=True)
             z[live, 0, :] = z_start[live]
             z[live, -1, :] = z_goal[live]
             entry["latent_abs_max"] = float(np.abs(z).max())
 
-            x_t = forward_map(z, centre, A, bias, lam, mask)
-            eps = self._policy_noise(self._tensor(x_t), t, obs_cond, regions_t, code, gate, side=True)
+            # the Gauge map only builds the network input; the latent itself is
+            # advanced by the DDPM posterior
+            x_t = forward_map(z, centre, A, bias, CONSTRAINED_LAMBDA, mask)
+            eps = self._policy_noise(self._tensor(x_t), t, obs_cond, regions_t, 1.0, side=True)
             eps_np = eps.cpu().numpy().astype(np.float64)
-            z0_hat = self._x0_from_eps(z, eps_np, t)
-            x0_hat = self._clamp_physical(forward_map(z0_hat, centre, A, bias, lam, mask),
-                                          start_np, goal_np)
+            x0_hat = self._clamp_physical(
+                forward_map(self._x0_from_eps(z, eps_np, t), centre, A, bias,
+                            CONSTRAINED_LAMBDA, mask),
+                start_np, goal_np)
             if record_steps:
                 trajectory_steps.append({
                     "t": int(t), "n": int(n), "stage": "gauge",
-                    "lambda": float(lam), "gate": float(gate), "x0_hat": x0_hat.copy(),
+                    "lambda": float(CONSTRAINED_LAMBDA), "gate": 1.0, "x0_hat": x0_hat.copy(),
                 })
-
-            if t == 0:
-                entry.update({"stage": "final", "lambda": lam, "gate": gate})
-                log.record(entry)
-                break
-
-            lam_next = lambda_of(n + 1, self.lambda_max)
-            z0_next, stats = inverse_map(x0_hat, centre, A, bias, lam_next, mask, strict=False)
-            entry["denominator_min"] = stats.denominator_min
-            entry["amplification_max"] = stats.amplification_max
-            entry["invalid_points"] = len(stats.invalid_indices)
-            if not stats.valid:
-                for sample_index in self._handle_failure(log, t, n, lam_next, stats, "trajectory"):
-                    failed[sample_index] = True
-
-            # A failed sample never receives unmapped coordinates: it keeps its last
-            # valid latent and is reported instead of silently polluting the batch.
-            live = ~failed
-            z = np.where(live[:, None, None], self._renoise(z0_next, t - 1, rng), z_last_valid)
-            if live.any():
-                z_start, z_goal, _, _ = self._endpoint_latents(start_np, goal_np, regions_np, lam_next)
-                z[live, 0, :] = z_start[live]
-                z[live, -1, :] = z_goal[live]
-            z_last_valid = z.copy()
-            entry.update({"stage": "gauge", "lambda": lam, "gate": gate})
+            entry.update({"stage": "gauge", "lambda": float(CONSTRAINED_LAMBDA), "gate": 1.0})
+            z = self._ddpm_step(z, eps_np, t, rng)
             log.record(entry)
 
-        trajectory = np.array(x0_hat, dtype=np.float64, copy=True)
+        # final decode: the clean latent is mapped into the regions exactly once
+        if mode == "gauge" and regions_np is not None:
+            A, bias, centre, mask = regions_np
+            z_final = np.array(z, dtype=np.float64, copy=True)
+            if endpoint_latents is not None:
+                live = ~failed
+                z_final[live, 0, :] = endpoint_latents[0][live]
+                z_final[live, -1, :] = endpoint_latents[1][live]
+            trajectory = self._clamp_physical(
+                forward_map(z_final, centre, A, bias, CONSTRAINED_LAMBDA, mask),
+                start_np, goal_np)
+        else:
+            trajectory = self._clamp_physical(z, start_np, goal_np)
+
         if failed.any():
             trajectory[failed] = np.nan
 

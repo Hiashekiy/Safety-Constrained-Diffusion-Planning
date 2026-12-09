@@ -32,7 +32,7 @@ sys.path.insert(0, str(ROOT / "src"))
 from safety_diffusion.data import MazeDataset
 from safety_diffusion.data.gauge_dataset import build_gauge_sample
 from safety_diffusion.data.traj_map import wall_hits
-from safety_diffusion.gauge import diffusion_schedule, gauge_values
+from safety_diffusion.gauge import diffusion_schedule, gauge_values, phase_table
 from safety_diffusion.gauge.mapping import MAX_AMPLIFICATION
 from safety_diffusion.geometry import vertices_from_halfspaces
 from safety_diffusion.models import GaugeDiPPERPolicy
@@ -84,8 +84,7 @@ def _base_ade(entry, sample) -> float:
                                 axis=1).mean())
 
 
-def plot_sample(path: Path, sample, recorded, baseline, timesteps, lambda_max: float,
-                first_failure_t) -> dict:
+def plot_sample(path: Path, sample, recorded, baseline, timesteps, first_failure_t) -> dict:
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -141,9 +140,10 @@ def plot_sample(path: Path, sample, recorded, baseline, timesteps, lambda_max: f
     flat[0].legend(loc="upper right", fontsize=7)
     note = "no inverse failure" if first_failure_t is None else \
         "first inverse-map failure at t=%d; the sampler reports this sample as invalid" % first_failure_t
-    fig.suptitle("maze_%d traj_%d  lambda_max %.3f  (every 6th region drawn)\n%s"
+    fig.suptitle("maze_%d traj_%d  switch at t=%d, lambda=%.1f afterwards  (every 6th region drawn)\n%s"
                  % (sample.diagnostics["map_in_name"], sample.diagnostics["traj_index"],
-                    lambda_max, note), fontsize=11)
+                    phase_table()["switch_timestep"], phase_table()["constrained_lambda"],
+                    note), fontsize=11)
     fig.tight_layout(rect=(0, 0, 1, 0.95))
     path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(path, dpi=130)
@@ -169,7 +169,7 @@ def plot_sample(path: Path, sample, recorded, baseline, timesteps, lambda_max: f
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--side-checkpoint", type=Path, required=True,
-                        help="trained side branch; its lambda_max is reused")
+                        help="trained side branch (gauge_side_branch.pt)")
     parser.add_argument("--maps", type=str, default="10,80,150,320",
                         help="map ids outside 200-249 are unseen by the branch")
     parser.add_argument("--traj", type=int, default=0)
@@ -184,16 +184,16 @@ def main() -> int:
     adapter = NeuralIRISAdapter(crop_m=2.0, patch_size=128, device=args.device)
     policy = GaugeDiPPERPolicy.from_checkpoint(CHECKPOINT, device=args.device)
     policy.eval()
-    lambda_max = float(policy.load_side_branch(args.side_checkpoint))
+    policy.load_side_branch(args.side_checkpoint)
     # the side branch is built on the CPU; the training entry moves it the same way
     policy.to(args.device)
-    print("loaded side branch %s (lambda_max %.4f)" % (args.side_checkpoint, lambda_max))
+    print("loaded side branch %s" % args.side_checkpoint)
 
-    sampler = GaugeSampler(policy, lambda_max,
+    sampler = GaugeSampler(policy,
                            alphas_cumprod=diffusion_schedule()["alphas_cumprod"],
                            device=args.device, on_inverse_failure="mark")
 
-    report = {"lambda_max": lambda_max, "device": args.device, "seed": args.seed,
+    report = {"schedule": phase_table(), "device": args.device, "seed": args.seed,
               "timesteps": timesteps, "samples": [], "skipped": []}
 
     for mid in [int(m) for m in args.maps.split(",") if m.strip()]:
@@ -232,7 +232,7 @@ def main() -> int:
 
         entry = plot_sample(args.out / ("maze_%d_traj_%d.png" % (mid, args.traj)),
                             sample, result["trajectory_steps"], base["trajectory_steps"],
-                            timesteps, lambda_max, first_failure_t)
+                            timesteps, first_failure_t)
         entry.update({"mid": int(mid), "traj": int(args.traj),
                       "map_used": int(sample.diagnostics["map_used"]),
                       "pairing_status": sample.diagnostics["pairing_status"],

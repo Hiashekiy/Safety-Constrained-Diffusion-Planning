@@ -5,7 +5,8 @@
 
 The only loss is the latent noise MSE. The original DiPPeR network is frozen
 explicitly here, and the optimiser only ever receives the Gauge side branch
-(polygon encoder, Gauge scale encoder, fusion and Polygon-FiLM heads).
+(polygon encoder and Polygon-FiLM heads). The Gauge scale is fixed at lambda = 1,
+so there is no scale encoder, no fusion and no lambda_max metadata.
 
 Samples do not share a halfspace count: Neural-IRIS returns one separating
 halfspace per obstacle boundary pixel, so `M` differs between maps and between
@@ -33,7 +34,8 @@ from ..data.gauge_dataset import GaugePolygonSample, build_gauge_sample
 from ..data.sample_cache import CachedSamples
 from ..data.traj_map import InvalidMapPairError
 from ..gauge.mapping import MAX_AMPLIFICATION, gauge_values
-from ..gauge.schedule import NUM_TIMESTEPS, calibrate_lambda_max, diffusion_schedule
+from ..gauge.schedule import (CONSTRAINED_LAMBDA, NUM_TIMESTEPS, constrained_timesteps,
+                                diffusion_schedule, phase_table)
 from ..geometry.regions import RegionValidityError
 from ..models.gauge_policy import GaugeDiPPERPolicy
 from ..sampling.neural_iris_adapter import NeuralIRISError
@@ -54,8 +56,6 @@ class TrainConfig:
     num_timesteps: int = NUM_TIMESTEPS
     device: str = "cpu"
     seed: int = 0
-    lambda_max: Optional[float] = None
-    lambda_scale: float = 1.0
     cache_dir: Optional[str | Path] = None
     log_every: int = 50
     min_margin: float = 1.0 / MAX_AMPLIFICATION
@@ -114,16 +114,20 @@ def _side_delta(parameters, reference) -> float:
 
 
 def train_step(policy: GaugeDiPPERPolicy, optimizer: torch.optim.Optimizer,
-               batch: Dict[str, np.ndarray], lambda_max: float,
+               batch: Dict[str, np.ndarray],
                alphas_cumprod: np.ndarray, rng: np.random.Generator,
                timestep: Optional[np.ndarray] = None, device: str = "cpu") -> Dict[str, Any]:
-    """One optimiser step on the latent noise MSE."""
+    """One optimiser step on the latent noise MSE of the constrained phase.
+
+    A timestep that is not supplied is drawn from the constrained phase only:
+    the guidance steps run the frozen base network alone and carry no gradient.
+    """
     gt = np.asarray(batch["gt"], dtype=np.float64)
     size = gt.shape[0]
     if timestep is None:
-        timestep = rng.integers(0, len(alphas_cumprod), size=size)
+        timestep = rng.choice(constrained_timesteps(), size=size)
     step = build_gauge_step(gt, batch["A"], batch["bias"], batch["centre"], batch["mask"],
-                            timestep, lambda_max, alphas_cumprod, rng=rng, strict=True)
+                            timestep, alphas_cumprod, rng=rng, strict=True)
 
     image = _as_tensor(batch["occupancy"], device).permute(0, 3, 1, 2)
     start = _as_tensor(batch["start"], device)
@@ -138,7 +142,6 @@ def train_step(policy: GaugeDiPPERPolicy, optimizer: torch.optim.Optimizer,
         region_bias=_as_tensor(batch["bias"], device),
         region_centre=_as_tensor(batch["centre"], device),
         region_mask=_as_tensor(batch["mask"], device, dtype=torch.bool),
-        gauge_scale_code=_as_tensor(step.gauge_scale_code, device),
         polygon_gate=_as_tensor(step.polygon_gate, device),
     )
     loss = noise_mse(prediction, _as_tensor(step.target, device))
@@ -228,13 +231,6 @@ def train(config: TrainConfig, dataset=None, adapter=None,
     usable_array = np.asarray(usable, dtype=np.int64)
     usable_count = int(usable_array.size)
 
-    lambda_max = config.lambda_max
-    if lambda_max is None and cached is not None:
-        lambda_max = cached.lambda_max
-    if lambda_max is None:
-        values = [gauge_values(s.gt_trajectory, s.centre, s.A, s.bias, s.mask) for s in source]
-        lambda_max = calibrate_lambda_max(np.concatenate(values)) * config.lambda_scale
-
     policy = GaugeDiPPERPolicy.from_checkpoint(config.checkpoint, device=device)
     policy.to(device)
     policy.freeze_base()
@@ -258,7 +254,8 @@ def train(config: TrainConfig, dataset=None, adapter=None,
     def snapshot(complete: bool) -> Dict[str, Any]:
         base_after = _fingerprint(policy.base)
         return {
-            "lambda_max": float(lambda_max),
+            "schedule": phase_table(),
+            "constrained_lambda": CONSTRAINED_LAMBDA,
             "cache_dir": None if config.cache_dir is None else str(config.cache_dir),
             "epochs_requested": None if config.epochs is None else int(config.epochs),
             "samples": usable_count,
@@ -286,7 +283,7 @@ def train(config: TrainConfig, dataset=None, adapter=None,
         }
 
     def save(complete: bool) -> None:
-        policy.save_side_branch(side_path, lambda_max=float(lambda_max))
+        policy.save_side_branch(side_path)
         (output_dir / "train_summary.json").write_text(
             json.dumps(snapshot(complete), indent=2, default=str), encoding="utf-8")
 
@@ -306,8 +303,7 @@ def train(config: TrainConfig, dataset=None, adapter=None,
             if step_index >= total_steps:
                 break
             batch = collate_samples([source[int(i)] for i in chosen])
-            stats = train_step(policy, optimizer, batch, float(lambda_max), alphas_cumprod, rng,
-                               device=device)
+            stats = train_step(policy, optimizer, batch, alphas_cumprod, rng, device=device)
             stats["step"] = step_index
             stats["epoch"] = epoch
             stats["batch"] = [int(i) for i in chosen]

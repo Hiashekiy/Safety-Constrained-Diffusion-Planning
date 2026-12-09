@@ -21,7 +21,7 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from safety_diffusion.data import MazeDataset
 from safety_diffusion.data.traj_map import wall_hits
-from safety_diffusion.gauge import calibrate_lambda_max, diffusion_schedule, gauge_values
+from safety_diffusion.gauge import diffusion_schedule, gauge_values, phase_table
 from safety_diffusion.models import GaugeDiPPERPolicy
 from safety_diffusion.sampling import NeuralIRISAdapter
 from safety_diffusion.sampling.neural_iris_adapter import NeuralIRISError
@@ -115,10 +115,8 @@ def main() -> int:
     parser.add_argument("--traj", type=int, default=0)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--stations", type=int, default=90)
-    parser.add_argument("--lambda-scale", type=float, default=1.0,
-                        help="multiply the calibrated lambda_max (diagnostic)") 
     parser.add_argument("--side-checkpoint", type=Path, default=None,
-                        help="trained Gauge side branch (gauge_side_branch.pt); its lambda_max is reused")
+                        help="trained Gauge side branch (gauge_side_branch.pt)")
     parser.add_argument("--out", type=Path, default=ROOT / "outputs" / "gauge_demo")
     args = parser.parse_args()
 
@@ -134,26 +132,12 @@ def main() -> int:
     adapter = NeuralIRISAdapter(crop_m=2.0, patch_size=128, device=device)
     policy = GaugeDiPPERPolicy.from_checkpoint(CHECKPOINT, device=device)
     policy.eval()
-    trained_lambda = None
     if args.side_checkpoint is not None:
-        trained_lambda = policy.load_side_branch(args.side_checkpoint)
-        print("loaded side branch %s (lambda_max %s)" % (args.side_checkpoint, trained_lambda))
+        policy.load_side_branch(args.side_checkpoint)
+        print("loaded side branch %s" % args.side_checkpoint)
 
     gt_unit = (np.asarray(traj_m) + 5.0) / 5.0 - 1.0
-    if trained_lambda is not None:
-        # Inference must use the lambda_max the branch was trained with, so the GT
-        # region generation and calibration are skipped entirely.
-        lambda_max = float(trained_lambda)
-        print("lambda_max %.3f (from the side branch checkpoint)" % lambda_max)
-    else:
-        # calibrate lambda_max on the GT regions of this sample
-        seq_gt, _ = regions_from_guide(traj_m, blocked, adapter, stations=args.stations)
-        A_gt, bias_gt, centre_gt, mask_gt = regions_to_unit_box(seq_gt)
-        from safety_diffusion.sampling import fixed_count_stations
-        gt_resampled = fixed_count_stations(gt_unit, 180)
-        g_gt = gauge_values(gt_resampled, centre_gt, A_gt, bias_gt, mask_gt)
-        lambda_max = calibrate_lambda_max(g_gt) * args.lambda_scale
-        print("lambda_max %.3f, gt gauge max %.4f" % (lambda_max, float(g_gt.max())))
+    print("schedule %s" % json.dumps(phase_table()))
 
     # The network sees the raw 0..100 occupancy cost of the paired map, exactly as
     # the training data build does; the binary grid stays for collision checks.
@@ -174,10 +158,10 @@ def main() -> int:
                seq.diagnostics["copied_regions"], seq.min_offset))
         return A[None], bias[None], centre[None], mask[None]
 
-    # The side branch is untrained, so inverse-map failures are expected here. They are
-    # marked per sample and reported instead of silently continuing with unmapped
-    # coordinates; pass on_inverse_failure="raise" to abort on the first failure.
-    sampler = GaugeSampler(policy, lambda_max, alphas_cumprod=diffusion_schedule()["alphas_cumprod"],
+    # Only the endpoint inverse maps can fail: the constrained loop never inverse-maps.
+    # Failures are marked per sample and reported instead of silently continuing with
+    # unmapped coordinates; pass on_inverse_failure="raise" to abort on the first one.
+    sampler = GaugeSampler(policy, alphas_cumprod=diffusion_schedule()["alphas_cumprod"],
                            device=device, on_inverse_failure="mark")
     started = time.time()
     try:
@@ -211,10 +195,10 @@ def main() -> int:
     args.out.mkdir(parents=True, exist_ok=True)
     np.savez_compressed(args.out / "sampling.npz", trajectory=trajectory,
                         guide=guide if guide is not None else np.zeros((0, 2)),
-                        lambda_max=lambda_max, steps=np.asarray(result["steps"], dtype=object))
+                        steps=np.asarray(result["steps"], dtype=object))
     (args.out / "summary.json").write_text(json.dumps({
         "map": args.map, "traj": args.traj, "pair": list(map(str, pair)),
-        "lambda_max": lambda_max, "seconds": elapsed,
+        "schedule": phase_table(), "seconds": elapsed,
         "log": result["log"], "steps": len(result["steps"]), "metrics": metrics,
     }, indent=2, default=str), encoding="utf-8")
     plot(args.out / "sampling.png", blocked, trajectory, guide,

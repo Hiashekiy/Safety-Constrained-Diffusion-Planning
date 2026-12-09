@@ -95,29 +95,31 @@ map_used, hits_own, hits_used, status = res.resolve(map_id, k)
 
 ```python
 from safety_diffusion.sampling.regions import regions_from_guide, regions_to_unit_box
-from safety_diffusion.gauge import calibrate_lambda_max, diffusion_schedule, gauge_values
+from safety_diffusion.gauge import (CONSTRAINED_LAMBDA, GUIDANCE_STEPS, diffusion_schedule,
+                                    gauge_values, phase_table)
 from safety_diffusion.models import GaugeDiPPERPolicy
 from safety_diffusion.training import GaugeSampler, build_gauge_step
 
 seq, stations_m = regions_from_guide(guide_m, blocked, adapter, stations=90,
                                      on_invalid="copy_previous")
 A, bias, centre, mask = regions_to_unit_box(seq)          # 全部在 [-1,1] 单位框
-lambda_max = calibrate_lambda_max(gauge_values(gt180, centre, A, bias, mask))
 
 policy = GaugeDiPPERPolicy.from_checkpoint(ckpt, device="cpu")
 eps = policy(sample=x_t, timestep=t, obs_cond=obs,
              region_A=A, region_bias=bias, region_centre=centre, region_mask=mask,
-             gauge_scale_code=code, polygon_gate=gate)
+             polygon_gate=gate)
 ```
 
 - 区域几何、轨迹、起终点统一在 $[-1,1]^2$ 单位框里；`regions_to_unit_box` 是均匀缩放，$g$ 与 $\lambda$ 的判据不变。
 - `region_A (B,180,M,2)`、`region_bias (B,180,M)`、`region_centre (B,180,2)`、`region_mask (B,180,M)`；`M` 是序列内的最大半空间数，短区域用 `mask` 标出无效行。
-- `gauge_scale_code (B,2)` 为 $[\ell_\lambda,a_\lambda]$；`polygon_gate` 是标量 $m_P(n)$，为 $0$ 时输出与原始网络逐元素相同。
-- `GaugeSampler.sample(...)` 必须传入 `start`、`goal`（单位框物理坐标）：最终轨迹与引导轨迹的端点被精确固定，Gauge 阶段的潜变量端点是 $F^{-1}_{P,\lambda}(x_e)$（首/末区域），不写入物理坐标。
-- `mode="gauge"`（默认）必须提供 `region_provider(guide_unit, device)`，返回 `(A,bias,centre,mask)`，在 $t=90$ 调用一次；`mode="baseline"` 是纯 DiPPeR 环路，不接受 `region_provider`，也不启用 Gauge 映射与 Polygon-FiLM。
-- 每一步检查逆映射 `stats.valid`：`on_inverse_failure="raise"`（默认）抛 `InverseMapFailure`（含 $t$、$\lambda$、无效点索引），`"mark"` 只标记失败样本并把其轨迹置为 NaN，未转换坐标不会进入下一阶段。
+- 调度只有两个阶段（`gauge/schedule.py`）：反向步 $n<20$（$t=99\to80$）为无约束引导，$\lambda=+\infty$、$m_P=0$；$n\ge20$（$t=79\to0$）为固定约束扩散，$\lambda=1$、$m_P=1$。没有 $\lambda_{\max}$、没有连续收缩、没有尺度编码。
+- `polygon_gate` 是标量 $m_P(n)\in\{0,1\}$，为 $0$ 时输出与原始网络逐元素相同；`side=False` 完全跳过 Polygon 分支。
+- `GaugeSampler.sample(...)` 必须传入 `start`、`goal`（单位框物理坐标）：最终轨迹与引导轨迹的端点被精确固定，约束阶段的潜变量端点是 $F^{-1}_{P,1}(x_e)$（首/末区域），不写入物理坐标。
+- `mode="gauge"`（默认）必须提供 `region_provider(guide_unit, device)`，返回 `(A,bias,centre,mask)`，在 $t=80$ 调用一次，区域此后不再改变；`mode="baseline"` 是纯 DiPPeR 环路，不接受 `region_provider`，也不启用 Gauge 映射与 Polygon-FiLM。
+- 约束阶段每一步只做 $x_t=F_{P,1}(z_t)$ 作为网络输入，潜变量本身用标准 DDPM 后验更新；循环内不做逆映射、不重新加噪；$100$ 步结束后只做一次最终解码 $X=F_{P,1}(z)$。
+- 循环内唯一的逆映射是端点：`stats.valid` 为假时 `on_inverse_failure="raise"`（默认）抛 `InverseMapFailure`（含 $t$、$\lambda$、无效点索引），`"mark"` 只标记失败样本并把其轨迹置为 NaN。
 - `regions_from_guide(..., on_invalid="copy_previous")` 的返回值必须检查 `seq.valid`；覆盖性或地图安全性无法验证的复制区域会使其为 `False`。
-- 训练步 `build_gauge_step(gt, A, bias, centre, mask, timestep, lambda_max, alphas_cumprod, rng)` 返回 `GaugeStep`，含网络输入、监督噪声与诊断；只接受 $100$ 步的 `alphas_cumprod`。
+- 训练步 `build_gauge_step(gt, A, bias, centre, mask, timestep, alphas_cumprod, rng)` 返回 `GaugeStep`，含网络输入、监督噪声与诊断；只接受 $100$ 步的 `alphas_cumprod`，且只接受约束阶段的时间步 $t\in\{0,\dots,79\}$（引导阶段由冻结主干单独完成，不产生分支梯度）。干净潜变量标签固定为 $z_0=F^{-1}_{P,1}(X_{GT})$，与时间步无关。
 - `collate_samples` 把半空间轴补齐到 Batch 最大值（`A=0`、`bias=0`、`mask=False`），`train()` 按 `batch_size` 取小批量。
-- 分支权重用 `policy.save_side_branch(path, lambda_max)` 保存、`policy.load_side_branch(path)` 加载（校验缺失/多余参数、拒绝 `base.*`、验证原始权重未变），返回的 `lambda_max` 必须在推理时复用；演示脚本用 `--side-checkpoint` 加载。
+- 分支权重用 `policy.save_side_branch(path)` 保存、`policy.load_side_branch(path)` 加载（校验缺失/多余参数、拒绝 `base.*`、验证原始权重未变）；文件里不再带 `lambda_max`，加载返回 `None`。
 - 配对状态为 `unresolved` 或 `map_used` 仍有撞墙点的样本会被 `InvalidMapPairError` 拒绝。

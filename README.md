@@ -27,11 +27,9 @@ Safety-Constrained Diffusion Planning/
 │   │   └─ regions.py           180 区域的排序、中心规则与有效性检查
 │   ├─ gauge/
 │   │   ├─ mapping.py           g、正映射 F、逆映射 F⁻¹、GT 裕度
-│   │   └─ schedule.py          λ(n)、m_P(n)、Gauge Scale 编码、扩散调度
+│   │   └─ schedule.py          两阶段调度 λ(n)、m_P(n)、扩散调度
 │   ├─ models/
 │   │   ├─ polygon_encoder.py   共享边 MLP + masked mean/max → 128 维区域 token
-│   │   ├─ gauge_encoder.py     [ℓ_λ, a_λ] → 128 维尺度 token
-│   │   ├─ fusion.py            区域 token 与尺度 token 融合
 │   │   ├─ film.py              多尺度 Polygon-FiLM 调制头（零初始化）
 │   │   ├─ gauge_policy.py      在既有特征接口挂 hook 的 GaugeDiPPERPolicy
 │   │   └─ README.md            基础模型 dipper 的定位与调用契约
@@ -113,8 +111,8 @@ Safety-Constrained Diffusion Planning/
 按 `docs/DiPPeR_Gauge_完整算法设计方案_V7_Gauge条件移入网络设计.md` 实现，分三层：
 
 1. **几何层**：`sampling/regions.py` 把引导轨迹变成 $90$ 个均匀站点、每站点一个 Neural-IRIS 凸区域，再按 $A_1,O_1,A_2,\dots,O_{89},A_{90}$ 排成 $180$ 个区域，末端复制 $A_{90}$；`geometry/regions.py` 负责中心规则（原始区域用椭圆中心、交集用面积质心）与有效性检查。
-2. **Gauge 层**：`gauge/mapping.py` 计算 $g_{i}(v)=\max_j a_{ij}^{\top}v/d_{ij}$、正映射 $F_{P_i,\lambda}$ 与逆映射 $F^{-1}_{P_i,\lambda}$；`gauge/schedule.py` 给出 $\lambda(n)$、门控 $m_P(n)$ 与尺度编码 $[\ell_\lambda,a_\lambda]$。
-3. **网络层**：`models/polygon_encoder.py` 把每个区域的半空间压成 $128$ 维 token，`models/gauge_encoder.py` 编码尺度，`models/fusion.py` 融合，`models/film.py` 在 $5$ 个尺度上做 Polygon-FiLM，`models/gauge_policy.py` 用 forward hook 改既有特征输出，调制头零初始化。
+2. **Gauge 层**：`gauge/mapping.py` 计算 $g_{i}(v)=\max_j a_{ij}^{\top}v/d_{ij}$、正映射 $F_{P_i,\lambda}$ 与逆映射 $F^{-1}_{P_i,\lambda}$；`gauge/schedule.py` 给出两阶段调度：前 $20$ 个反向步（$t=99\to80$）无约束，$\lambda=+\infty$、$m_P=0$；后 $80$ 步（$t=79\to0$）固定 $\lambda=1$、$m_P=1$。
+3. **网络层**：`models/polygon_encoder.py` 把每个区域的半空间压成 $128$ 维 token，`models/film.py` 在 $5$ 个尺度上做 Polygon-FiLM，`models/gauge_policy.py` 用 forward hook 改既有特征输出，调制头零初始化。尺度固定为 $\lambda=1$，因此没有 Gauge Scale Encoder，也没有时变融合模块。
 
 ```powershell
 & "E:\CondaEnvData\envs\GGMPC\python.exe" tests\smoke_geometry_gauge.py   # 几何 / Gauge / 调度
@@ -131,7 +129,7 @@ Safety-Constrained Diffusion Planning/
 | 交集面积 | 中位 $1.8352\ \mathrm{m^2}$，最小 $1.2013\ \mathrm{m^2}$ |
 | 区域中心到边界的最近距离 | $0.4786\ \mathrm{m}$ |
 | GT 的 $g$ | 最大 $0.8085$，$180/180$ 个点 $\delta>0$ |
-| 标定的 $\lambda_{\max}$ | $68.449$ |
+| 约束阶段 $\lambda$ | 固定 $1$（$t\le79$），引导阶段 $+\infty$ |
 | 正逆映射往返误差 | $8.882\times10^{-16}$ |
 | 参数量 | 基础 $83{,}783{,}746$，新增 $776{,}640$，合计 $84{,}560{,}386$ |
 | 零初始化偏差 | 与原始网络逐元素差 $0$；扰动调制头后 $5.173\times10^{-3}$ |
@@ -139,7 +137,7 @@ Safety-Constrained Diffusion Planning/
 
 自检脚本 `probe_oracle_sampler.py` 把网络的输出噪声反解成「应该产生哪条干净轨迹」，因此只要采样环路的 $\lambda$ 索引、坐标切换或噪声代数有一处错，误差就是米级；实测 $2.9\times10^{-7}\ \mathrm{m}$ 说明环路本身正确。
 
-网络未训练，端到端采样的结果不能当轨迹用。`demo_gauge_pipeline.py` 在 maze_0 traj_0 上跑三个随机种子：轨迹点 $100\%$ 落在各自区域内、碰墙 $2/4/1$ 个（引导轨迹是 $11/11/15$ 个），但路径长度 $112.7\ \mathrm{m}$（引导约 $12\ \mathrm{m}$）、起点偏差最大 $6.80\ \mathrm{m}$，$g$ 最大 $0.998$ 说明点被推到区域边界上。把 $\lambda_{\max}$ 放大 $10^4$ 倍后结果几乎不变，所以这不是 Gauge 映射造成的，而是未训练网络配合文档规定的「每步重建 $\hat X_0$ 后重新加噪」采样式。
+网络未训练，端到端采样的结果不能当轨迹用。上表与下面这段数字来自已删除的时变 Gauge 方案（每步重建 $\hat X_0$ 后重新加噪），保留作对照：`demo_gauge_pipeline.py` 在 maze_0 traj_0 上跑三个随机种子，轨迹点 $100\%$ 落在各自区域内、碰墙 $2/4/1$ 个（引导轨迹是 $11/11/15$ 个），但路径长度 $112.7\ \mathrm{m}$（引导约 $12\ \mathrm{m}$）、起点偏差最大 $6.80\ \mathrm{m}$，$g$ 最大 $0.998$。把 $\lambda_{\max}$ 放大 $10^4$ 倍后结果几乎不变，说明偏差来自未训练网络本身。改成两阶段固定约束后需要重新统计。
 
 ## 已知问题
 

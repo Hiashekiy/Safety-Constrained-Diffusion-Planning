@@ -1,4 +1,4 @@
-"""Closed-loop GaugeSampler behaviour: endpoints, modes and inverse failures."""
+"""Closed-loop GaugeSampler behaviour: the two phases, endpoints, modes and failures."""
 
 from __future__ import annotations
 
@@ -7,23 +7,23 @@ import pytest
 import torch
 
 from safety_diffusion.gauge import inverse_map
-from safety_diffusion.gauge.mapping import forward_map
-from safety_diffusion.gauge.schedule import GUIDANCE_STEPS, lambda_of
+from safety_diffusion.gauge.schedule import CONSTRAINED_LAMBDA, GUIDANCE_STEPS
 from safety_diffusion.training import GaugeSampler, InverseMapFailure
 
 from conftest import square_regions
 
 LENGTH = 180
 STEPS = 100
-LAMBDA_MAX = 8.0
+SWITCH_T = STEPS - GUIDANCE_STEPS              # t = 80, the last guidance step
+SHIFT = np.array([0.15, 0.1])
 
 
 def _sampler(policy, **kwargs) -> GaugeSampler:
     # A mild alpha schedule keeps the stand-in network's x0 estimate bounded, so
     # the test exercises the coordinate handling rather than a diverging denoiser.
     alphas = np.linspace(0.55, 0.99, STEPS)
-    return GaugeSampler(policy, lambda_max=LAMBDA_MAX, alphas_cumprod=alphas,
-                        num_timesteps=STEPS, device="cpu", clip_latent=5.0, **kwargs)
+    return GaugeSampler(policy, alphas_cumprod=alphas, num_timesteps=STEPS, device="cpu",
+                        clip_latent=5.0, **kwargs)
 
 
 def _inputs(batch: int = 2):
@@ -33,15 +33,54 @@ def _inputs(batch: int = 2):
     return image, torch.tensor(start, dtype=torch.float32), torch.tensor(goal, dtype=torch.float32), start, goal
 
 
-def _provider(half_width):
+def _provider(half_width, shift=(0.0, 0.0)):
+    """Regions centred on the endpoints, optionally moved off them."""
+    shift = np.asarray(shift, dtype=np.float64)
+
     def provider(guide: np.ndarray, device: str):
-        return square_regions(guide.shape[0], guide.shape[1], guide[:, 0], guide[:, -1], half_width)
+        return square_regions(guide.shape[0], guide.shape[1],
+                              guide[:, 0] + shift, guide[:, -1] + shift, half_width)
     return provider
+
+
+def _run_with_spies(sampler, image, start_t, goal_t, regions, monkeypatch):
+    """Run the loop recording every Gauge map call, posterior step and network call."""
+    import safety_diffusion.training.inference as inference
+
+    mapped, stepped, calls = [], [], []
+    real_forward = inference.forward_map
+    real_step = sampler._ddpm_step
+    real_noise = sampler._policy_noise
+
+    def spy_forward(z, centre, A, bias, lam, mask=None):
+        out = real_forward(z, centre, A, bias, lam, mask)
+        mapped.append({"z": np.asarray(z, dtype=np.float64).copy(), "lambda": float(lam),
+                       "x": np.asarray(out, dtype=np.float64).copy()})
+        return out
+
+    def spy_step(latent, eps, t, rng):
+        out = real_step(latent, eps, t, rng)
+        stepped.append({"t": int(t), "z": np.asarray(latent, dtype=np.float64).copy(),
+                        "eps": np.asarray(eps, dtype=np.float64).copy(),
+                        "z_next": np.asarray(out, dtype=np.float64).copy()})
+        return out
+
+    def spy_noise(sample, t, obs_cond, regions_arg, gate, side):
+        calls.append({"t": int(t), "gate": float(gate), "side": bool(side),
+                      "sample": np.asarray(sample.cpu(), dtype=np.float64).copy()})
+        return real_noise(sample, t, obs_cond, regions_arg, gate, side)
+
+    monkeypatch.setattr(inference, "forward_map", spy_forward)
+    monkeypatch.setattr(sampler, "_ddpm_step", spy_step)
+    monkeypatch.setattr(sampler, "_policy_noise", spy_noise)
+    result = sampler.sample(image=image, start=start_t, goal=goal_t, seed=0,
+                            region_provider=lambda guide, dev: regions)
+    return result, mapped, stepped, calls
 
 
 def test_sampler_rejects_a_non_100_step_schedule(fake_policy):
     with pytest.raises(ValueError, match="100 diffusion steps"):
-        GaugeSampler(fake_policy, lambda_max=LAMBDA_MAX, num_timesteps=20, device="cpu")
+        GaugeSampler(fake_policy, num_timesteps=20, device="cpu")
 
 
 def test_gauge_mode_requires_a_region_provider(fake_policy):
@@ -83,16 +122,14 @@ def test_latent_endpoints_are_inverse_mapped_not_physical(fake_policy):
     _, _, _, start, goal = _inputs()
     # Region centres are offset from the endpoints, so the latent endpoint is a
     # genuinely different point from the physical one.
-    shift = np.array([0.15, 0.1])
-    regions = square_regions(2, LENGTH, start + shift, goal + shift, 0.4)
+    regions = square_regions(2, LENGTH, start + SHIFT, goal + SHIFT, 0.4)
     sampler = _sampler(fake_policy)
-    lam = 3.0
-    z_start, z_goal, stats_start, stats_goal = sampler._endpoint_latents(start, goal, regions, lam)
+    z_start, z_goal, stats_start, stats_goal = sampler._endpoint_latents(start, goal, regions)
     A, bias, centre, mask = regions
     expected_start = inverse_map(start[:, None], centre[:, 0:1], A[:, 0:1], bias[:, 0:1],
-                                 lam, mask[:, 0:1])[0][:, 0]
+                                 CONSTRAINED_LAMBDA, mask[:, 0:1])[0][:, 0]
     expected_goal = inverse_map(goal[:, None], centre[:, -1:], A[:, -1:], bias[:, -1:],
-                                lam, mask[:, -1:])[0][:, 0]
+                                CONSTRAINED_LAMBDA, mask[:, -1:])[0][:, 0]
     assert stats_start.valid and stats_goal.valid
     assert np.allclose(z_start, expected_start)
     assert np.allclose(z_goal, expected_goal)
@@ -116,21 +153,24 @@ def test_baseline_mode_runs_without_regions(fake_policy):
 def test_inverse_failure_raises_with_context(fake_policy):
     image, start_t, goal_t, _, _ = _inputs()
     sampler = _sampler(fake_policy, on_inverse_failure="raise")
+    # The region centres sit off the endpoints, so a region this small leaves the
+    # physical endpoint outside it: g > lambda = 1 and the inverse map has no domain.
     with pytest.raises(InverseMapFailure) as excinfo:
         sampler.sample(image=image, start=start_t, goal=goal_t, seed=0,
-                       region_provider=_provider(1e-6))
+                       region_provider=_provider(0.1, SHIFT))
     failure = excinfo.value
     assert failure.invalid_indices
     assert failure.samples == [0, 1]
-    assert np.isfinite(failure.lam)
+    assert failure.lam == CONSTRAINED_LAMBDA
+    assert failure.timestep == SWITCH_T - 1
 
 
 def test_inverse_failure_only_marks_the_failing_sample(fake_policy):
     image, start_t, goal_t, start, goal = _inputs()
     sampler = _sampler(fake_policy, on_inverse_failure="mark")
-    half_width = np.array([[[2.0]], [[1e-6]]])
+    half_width = np.array([[[0.4]], [[0.1]]])
     result = sampler.sample(image=image, start=start_t, goal=goal_t, seed=0,
-                            region_provider=_provider(half_width))
+                            region_provider=_provider(half_width, SHIFT))
     assert list(result["valid"]) == [True, False]
     assert np.isfinite(result["trajectory"][0]).all()
     assert np.isnan(result["trajectory"][1]).all()
@@ -153,6 +193,8 @@ def test_record_steps_returns_every_reverse_step(fake_policy):
     assert all(step["x0_hat"].shape == (2, LENGTH, 2) for step in recorded)
     assert recorded[0]["stage"] == "guidance"
     assert recorded[0]["lambda"] == float("inf")
+    assert recorded[GUIDANCE_STEPS - 1]["stage"] == "guidance"
+    assert recorded[GUIDANCE_STEPS]["stage"] == "gauge"
     assert recorded[-1]["stage"] == "gauge"
     assert np.allclose(recorded[-1]["x0_hat"], result["trajectory"])
 
@@ -180,40 +222,6 @@ def test_region_provider_receives_the_guide(fake_policy):
     assert np.allclose(seen["guide"][:, -1], goal, atol=0.0)
 
 
-def _run_and_capture(sampler, image, start_t, goal_t, regions):
-    """Run without injected noise and return the result and every network input."""
-    sampler._renoise = lambda x0, t_next, rng: np.sqrt(sampler._alpha(t_next)) * x0
-    inputs = []
-    real_noise = sampler._policy_noise
-
-    def recorder(sample, t, obs_cond, regions_arg, code, gate, side):
-        inputs.append((int(t), np.asarray(sample.cpu(), dtype=np.float64).copy()))
-        return real_noise(sample, t, obs_cond, regions_arg, code, gate, side)
-
-    sampler._policy_noise = recorder
-    result = sampler.sample(image=image, start=start_t, goal=goal_t, seed=0,
-                            region_provider=lambda guide, dev: regions)
-    return result, {t: x for t, x in inputs}
-
-
-def test_guide_enters_the_gauge_phase_as_the_latent(fake_policy):
-    """The guide is renoised and used directly as the latent of the first Gauge step."""
-    image, start_t, goal_t, start, goal = _inputs()
-    sampler = _sampler(fake_policy)
-    regions = square_regions(2, LENGTH, start, goal, 2.0)
-    A, bias, centre, mask = regions
-    t_switch = STEPS - 1 - GUIDANCE_STEPS
-
-    result, inputs = _run_and_capture(sampler, image, start_t, goal_t, regions)
-    assert result["valid"].all()
-    z = np.sqrt(sampler._alpha(t_switch)) * result["guide"]
-    z = np.clip(z, -sampler.clip_latent, sampler.clip_latent)
-    z[:, 0, :] = start
-    z[:, -1, :] = goal
-    lam = lambda_of(GUIDANCE_STEPS, LAMBDA_MAX)
-    assert np.allclose(inputs[t_switch], forward_map(z, centre, A, bias, lam, mask), atol=1e-6)
-
-
 def test_the_guide_is_never_inverse_mapped(fake_policy, monkeypatch):
     """The switch applies no inverse map to the guide."""
     import safety_diffusion.training.inference as inference
@@ -233,6 +241,91 @@ def test_the_guide_is_never_inverse_mapped(fake_policy, monkeypatch):
                             region_provider=_provider(2.0))
     full = [call for call in seen if call[0][1] == LENGTH]
     assert not [call for call in full if np.allclose(call[1], result["guide"])]
+
+
+def test_the_constrained_loop_only_inverse_maps_the_endpoints(fake_policy, monkeypatch):
+    """No inverse map is applied to a whole trajectory anywhere in the loop."""
+    import safety_diffusion.training.inference as inference
+
+    image, start_t, goal_t, _, _ = _inputs()
+    sampler = _sampler(fake_policy)
+    shapes = []
+    real = inference.inverse_map
+
+    def spy(x, centre, A, bias, lam, mask, *args, **kwargs):
+        shapes.append(np.asarray(x).shape)
+        return real(x, centre, A, bias, lam, mask, *args, **kwargs)
+
+    monkeypatch.setattr(inference, "inverse_map", spy)
+    sampler.sample(image=image, start=start_t, goal=goal_t, seed=0,
+                   region_provider=_provider(2.0))
+    assert shapes
+    assert all(shape[1] == 1 for shape in shapes), shapes[:5]
+
+
+def test_guidance_steps_run_the_plain_network(fake_policy, monkeypatch):
+    image, start_t, goal_t, _, _ = _inputs()
+    sampler = _sampler(fake_policy)
+    regions = square_regions(2, LENGTH, start_t.numpy(), goal_t.numpy(), 2.0)
+    _, _, _, calls = _run_with_spies(sampler, image, start_t, goal_t, regions, monkeypatch)
+
+    guidance = [call for call in calls if call["t"] >= SWITCH_T]
+    constrained = [call for call in calls if call["t"] < SWITCH_T]
+    assert len(guidance) == GUIDANCE_STEPS
+    assert all(call["side"] is False and call["gate"] == 0.0 for call in guidance)
+    assert len(constrained) == STEPS - GUIDANCE_STEPS
+    assert all(call["side"] is True and call["gate"] == 1.0 for call in constrained)
+
+
+def test_constrained_steps_map_forward_then_step_the_posterior(fake_policy, monkeypatch):
+    """Inside the loop the latent is only mapped for the network input."""
+    image, start_t, goal_t, start, goal = _inputs()
+    sampler = _sampler(fake_policy)
+    regions = square_regions(2, LENGTH, start, goal, 2.0)
+    result, mapped, stepped, calls = _run_with_spies(sampler, image, start_t, goal_t,
+                                                     regions, monkeypatch)
+    assert result["valid"].all()
+    assert len(stepped) == STEPS
+    assert [entry["t"] for entry in stepped] == list(range(STEPS - 1, -1, -1))
+    by_t = {call["t"]: call for call in calls}
+
+    # two forward maps per constrained step: the network input and the x0 estimate
+    assert len(mapped) == 2 * (STEPS - GUIDANCE_STEPS) + 1
+    for offset, t in enumerate(range(SWITCH_T - 1, -1, -1)):
+        entry = stepped[STEPS - 1 - t]
+        network_map = mapped[2 * offset]
+        assert network_map["lambda"] == CONSTRAINED_LAMBDA
+        assert np.allclose(entry["z"], network_map["z"])
+        assert np.allclose(by_t[t]["sample"], network_map["x"])
+
+
+def test_the_first_constrained_latent_comes_from_the_guidance_phase(fake_policy, monkeypatch):
+    image, start_t, goal_t, start, goal = _inputs()
+    sampler = _sampler(fake_policy)
+    regions = square_regions(2, LENGTH, start, goal, 2.0)
+    _, mapped, stepped, _ = _run_with_spies(sampler, image, start_t, goal_t, regions, monkeypatch)
+
+    z_start, z_goal, _, _ = sampler._endpoint_latents(start, goal, regions)
+    carried = stepped[STEPS - 1 - SWITCH_T]["z_next"]
+    assert np.allclose(mapped[0]["z"][:, 1:-1], carried[:, 1:-1])
+    assert np.allclose(mapped[0]["z"][:, 0], z_start)
+    assert np.allclose(mapped[0]["z"][:, -1], z_goal)
+
+
+def test_the_final_decode_happens_once_after_the_loop(fake_policy, monkeypatch):
+    image, start_t, goal_t, start, goal = _inputs()
+    sampler = _sampler(fake_policy)
+    regions = square_regions(2, LENGTH, start, goal, 2.0)
+    result, mapped, stepped, _ = _run_with_spies(sampler, image, start_t, goal_t, regions, monkeypatch)
+
+    z_start, z_goal, _, _ = sampler._endpoint_latents(start, goal, regions)
+    expected = stepped[-1]["z_next"].copy()
+    expected[:, 0, :] = z_start
+    expected[:, -1, :] = z_goal
+    final = mapped[-1]
+    assert final["lambda"] == CONSTRAINED_LAMBDA
+    assert np.allclose(final["z"], expected)
+    assert np.allclose(final["x"], result["trajectory"])
 
 
 def test_baseline_mode_never_inverse_maps(fake_policy, monkeypatch):

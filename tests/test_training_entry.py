@@ -7,7 +7,8 @@ import pytest
 import torch
 
 from safety_diffusion.data.gauge_dataset import GaugePolygonSample
-from safety_diffusion.gauge import diffusion_schedule, gauge_values
+from safety_diffusion.gauge import (CONSTRAINED_LAMBDA, GUIDANCE_STEPS, NUM_TIMESTEPS,
+                                    constrained_timesteps, diffusion_schedule, gauge_values)
 from safety_diffusion.models import GaugeDiPPERPolicy
 from safety_diffusion.training import TrainConfig, collate_samples, train, train_step
 from safety_diffusion.training.noise_step import build_gauge_step
@@ -94,7 +95,7 @@ def test_train_step_updates_only_the_side_branch():
     optimizer = torch.optim.Adam(list(policy.trainable_parameters()), lr=1e-2)
     batch = _batch()
     alphas = diffusion_schedule(100)["alphas_cumprod"]
-    stats = train_step(policy, optimizer, batch, lambda_max=8.0, alphas_cumprod=alphas,
+    stats = train_step(policy, optimizer, batch, alphas_cumprod=alphas,
                        rng=np.random.default_rng(0), timestep=np.array([50, 50]), device="cpu")
 
     assert np.isfinite(stats["loss"])
@@ -137,7 +138,6 @@ def test_zero_initialised_branch_reproduces_the_base_output():
         region_bias=torch.tensor(batch["bias"], dtype=torch.float32),
         region_centre=torch.tensor(batch["centre"], dtype=torch.float32),
         region_mask=torch.tensor(batch["mask"]),
-        gauge_scale_code=torch.tensor([[0.5, 1.0], [0.5, 1.0]]),
         polygon_gate=torch.ones(2),
     )
     assert torch.allclose(modulated, base_out, atol=1e-6)
@@ -159,8 +159,44 @@ def test_build_gauge_step_rejects_a_non_100_step_schedule():
     batch = _batch(batch=1)
     with pytest.raises(ValueError, match="100 diffusion steps"):
         build_gauge_step(batch["gt"], batch["A"], batch["bias"], batch["centre"], batch["mask"],
-                         np.array([50]), 8.0, np.linspace(0.5, 0.99, 20),
+                         np.array([50]), np.linspace(0.5, 0.99, 20),
                          rng=np.random.default_rng(0))
+
+
+def test_build_gauge_step_rejects_guidance_timesteps():
+    """The guidance steps run the frozen base network alone, so they are not trained."""
+    batch = _batch(batch=1)
+    alphas = diffusion_schedule(NUM_TIMESTEPS)["alphas_cumprod"]
+    for t in (NUM_TIMESTEPS - 1, NUM_TIMESTEPS - GUIDANCE_STEPS):
+        with pytest.raises(ValueError, match="constrained phase"):
+            build_gauge_step(batch["gt"], batch["A"], batch["bias"], batch["centre"], batch["mask"],
+                             np.array([t]), alphas, rng=np.random.default_rng(0))
+
+
+def test_build_gauge_step_uses_the_fixed_lambda_one():
+    batch = _batch(batch=1)
+    alphas = diffusion_schedule(NUM_TIMESTEPS)["alphas_cumprod"]
+    step = build_gauge_step(batch["gt"], batch["A"], batch["bias"], batch["centre"], batch["mask"],
+                            np.array([40]), alphas, rng=np.random.default_rng(0))
+    assert step.polygon_gate.tolist() == [1.0]
+    assert np.isfinite(step.sample).all()
+    assert np.isfinite(step.latent).all()
+    assert step.diagnostics["latent_abs_max"] > 0.0
+
+
+def test_train_step_samples_only_constrained_timesteps():
+    policy = _policy()
+    policy.freeze_base()
+    policy.train()
+    optimizer = torch.optim.Adam(list(policy.trainable_parameters()), lr=1e-3)
+    batch = _batch()
+    alphas = diffusion_schedule(NUM_TIMESTEPS)["alphas_cumprod"]
+    rng = np.random.default_rng(0)
+    allowed = set(constrained_timesteps().tolist())
+    for _ in range(6):
+        stats = train_step(policy, optimizer, batch, alphas, rng, device="cpu")
+        assert set(stats["timestep"]) <= allowed
+        assert all(t <= NUM_TIMESTEPS - GUIDANCE_STEPS - 1 for t in stats["timestep"])
 
 
 def test_train_rejects_a_non_100_step_configuration(tmp_path):
@@ -191,10 +227,13 @@ def test_train_runs_mini_batches_and_saves_a_reloadable_branch(tmp_path, monkeyp
     side_path = tmp_path / "gauge_side_branch.pt"
     assert side_path.is_file()
 
+    assert summary["schedule"]["guidance_steps"] == GUIDANCE_STEPS
+    assert summary["constrained_lambda"] == CONSTRAINED_LAMBDA
+    assert "lambda_max" not in summary
+
     trained = created[-1]
     fresh = _policy()
-    restored_lambda = fresh.load_side_branch(side_path)
-    assert restored_lambda == pytest.approx(summary["lambda_max"])
+    assert fresh.load_side_branch(side_path) is None
     for name, tensor in trained.state_dict().items():
         if not name.startswith("base."):
             assert torch.allclose(fresh.state_dict()[name], tensor), name
@@ -206,44 +245,36 @@ def test_load_side_branch_rejects_base_and_unknown_parameters(tmp_path):
             for name, tensor in policy.state_dict().items() if not name.startswith("base.")}
 
     with_base = tmp_path / "with_base.pt"
-    torch.save({"state_dict": {**good, "base.timestep_scale": torch.zeros(1)}, "lambda_max": 1.0},
-               with_base)
+    torch.save({"state_dict": {**good, "base.timestep_scale": torch.zeros(1)}}, with_base)
     with pytest.raises(ValueError, match="base"):
         policy.load_side_branch(with_base)
 
     unknown = tmp_path / "unknown.pt"
-    torch.save({"state_dict": {**good, "bogus": torch.zeros(1)}, "lambda_max": 1.0}, unknown)
+    torch.save({"state_dict": {**good, "bogus": torch.zeros(1)}}, unknown)
     with pytest.raises(ValueError, match="unexpected"):
         policy.load_side_branch(unknown)
 
     incomplete = tmp_path / "incomplete.pt"
     trimmed = dict(list(good.items())[:-1])
-    torch.save({"state_dict": trimmed, "lambda_max": 1.0}, incomplete)
+    torch.save({"state_dict": trimmed}, incomplete)
     with pytest.raises(ValueError, match="missing"):
         policy.load_side_branch(incomplete)
 
 
-def test_side_branch_requires_a_valid_lambda_max(tmp_path):
+def test_side_branch_checkpoint_carries_no_lambda_metadata(tmp_path):
+    """The Gauge scale is fixed at 1, so there is no lambda_max to reuse at inference."""
     policy = _policy()
-    with pytest.raises(ValueError):
-        policy.save_side_branch(tmp_path / "none.pt", lambda_max=None)
-    with pytest.raises(ValueError):
-        policy.save_side_branch(tmp_path / "zero.pt", lambda_max=0.0)
-    with pytest.raises(ValueError):
-        policy.save_side_branch(tmp_path / "inf.pt", lambda_max=float("inf"))
-
-    good = {name: tensor.detach().clone()
-            for name, tensor in policy.state_dict().items() if not name.startswith("base.")}
-    without = tmp_path / "without_lambda.pt"
-    torch.save({"state_dict": good}, without)
-    with pytest.raises(ValueError, match="lambda_max"):
-        policy.load_side_branch(without)
+    path = policy.save_side_branch(tmp_path / "side.pt")
+    payload = torch.load(str(path), map_location="cpu", weights_only=True)
+    assert "lambda_max" not in payload
+    assert set(payload) == {"state_dict"}
+    assert _policy().load_side_branch(path) is None
 
 
 def test_loading_the_side_branch_leaves_the_base_untouched(tmp_path):
     policy = _policy()
     base_before = {k: v.clone() for k, v in policy.base.state_dict().items()}
-    path = policy.save_side_branch(tmp_path / "side.pt", lambda_max=12.5)
+    path = policy.save_side_branch(tmp_path / "side.pt")
     other = _policy()
     with torch.no_grad():
         for parameter in other.base.parameters():

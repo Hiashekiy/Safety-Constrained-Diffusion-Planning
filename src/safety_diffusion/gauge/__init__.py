@@ -1,4 +1,4 @@
-"""Gauge function, forward/inverse maps and the lambda(n) schedule."""
+"""Gauge function, forward/inverse maps and the two-phase schedule."""
 
 from .mapping import (
     GaugeStats,
@@ -10,28 +10,34 @@ from .mapping import (
     offsets_from_halfspaces,
 )
 from .schedule import (
+    CONSTRAINED_LAMBDA,
+    GUIDANCE_STEPS,
     NUM_TIMESTEPS,
-    calibrate_lambda_max,
+    constrained_timesteps,
     diffusion_schedule,
-    gauge_scale_code,
+    is_guidance,
     lambda_of,
+    phase_table,
     polygon_gate,
-    smoothstep,
+    reverse_index,
 )
 
 __all__ = [
+    "CONSTRAINED_LAMBDA",
     "GaugeStats",
-    "broadcast_lambda",
+    "GUIDANCE_STEPS",
     "NUM_TIMESTEPS",
-    "calibrate_lambda_max",
+    "broadcast_lambda",
+    "constrained_timesteps",
     "diffusion_schedule",
     "forward_map",
-    "gauge_scale_code",
     "gauge_values",
     "gt_margins",
     "inverse_map",
+    "is_guidance",
     "lambda_of",
     "offsets_from_halfspaces",
+    "phase_table",
     "polygon_gate",
-    "smoothstep",
+    "reverse_index",
 ]

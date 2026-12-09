@@ -6,8 +6,8 @@ others are rejected, the largest halfspace count and the memory the retained
 samples occupy.
 
 With `--cache-dir` every accepted sample is written to disk as one uncompressed
-`.npz`, and `cache_meta.json` records the `lambda_max` calibrated over the whole
-set, so `scripts/train_gauge.py` can train from the cache without rebuilding the
+`.npz`, and `cache_meta.json` records what the build kept and rejected, so
+`scripts/train_gauge.py` can train from the cache without rebuilding the
 48-minute preprocessing. `--resume` reuses what is already in the cache.
 
     & $py scripts\build_training_set.py --limit 20
@@ -35,7 +35,7 @@ from safety_diffusion.data.gauge_dataset import build_gauge_sample, load_sample
 from safety_diffusion.data.sample_cache import (
     read_meta, sample_path, save_cached_sample, write_meta,
 )
-from safety_diffusion.gauge import calibrate_lambda_max, gauge_values
+from safety_diffusion.gauge import phase_table
 from safety_diffusion.geometry.regions import RegionValidityError
 from safety_diffusion.sampling import NeuralIRISAdapter
 from safety_diffusion.sampling.neural_iris_adapter import NeuralIRISError
@@ -102,7 +102,6 @@ def main() -> int:
     reused = 0
     max_edges = 0
     edge_histogram: Counter[int] = Counter()
-    gauge_parts: list[np.ndarray] = []
     started = time.time()
 
     def record_kept(sample, mid: int, k: int) -> None:
@@ -113,9 +112,6 @@ def main() -> int:
         edges = int(sample.A.shape[1])
         max_edges = max(max_edges, edges)
         edge_histogram[edges] += 1
-        gauge_parts.append(np.asarray(
-            gauge_values(sample.gt_trajectory, sample.centre, sample.A, sample.bias, sample.mask),
-            dtype=np.float64).ravel())
 
     def build_report(complete: bool) -> dict:
         elapsed = time.time() - started
@@ -143,15 +139,11 @@ def main() -> int:
                                        indent=2, ensure_ascii=False), encoding="utf-8")
 
     def write_cache(complete: bool) -> None:
-        if args.cache_dir is None or not gauge_parts:
+        if args.cache_dir is None:
             return
-        values = np.concatenate(gauge_parts)
         meta = {
             "complete": complete,
-            "lambda_max": float(calibrate_lambda_max(values)),
-            "lambda_quantile": 0.99,
-            "lambda_relative_shrink": 0.01,
-            "gauge_values": int(values.size),
+            "schedule": phase_table(),
             "samples": kept,
             "pairs": kept_pairs,
             "rejected": rejected,
@@ -215,15 +207,13 @@ def main() -> int:
             write_cache(complete=False)
 
     report = build_report(complete=True)
-    if gauge_parts:
-        report["lambda_max"] = float(calibrate_lambda_max(np.concatenate(gauge_parts)))
     print(json.dumps(report, indent=2, ensure_ascii=False))
     write_report(complete=True)
     write_cache(complete=True)
     if args.out is not None:
         print("wrote", args.out)
     if args.cache_dir is not None:
-        print("cache written to", args.cache_dir, "lambda_max", report.get("lambda_max"))
+        print("cache written to", args.cache_dir)
     return 0
 
 

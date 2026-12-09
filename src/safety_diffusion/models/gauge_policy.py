@@ -5,11 +5,14 @@ map / start-goal / timestep conditioning. The only addition is a per-scale
 modulation applied to existing feature tensors through forward hooks, gated by
 `m_P(n)` and zero-initialised, so a freshly constructed policy reproduces the
 base output bit for bit.
+
+The side branch is the Polygon Encoder plus the Polygon-FiLM heads. The Gauge
+scale is fixed, so there is no scale encoder and no fusion: the polygon token is
+the side token.
 """
 
 from __future__ import annotations
 
-import math
 import sys
 from pathlib import Path
 from typing import Dict, Mapping, Optional, Tuple
@@ -18,8 +21,6 @@ import torch
 from torch import nn
 
 from .film import DEFAULT_FILM_SCALES, PolygonFiLM
-from .fusion import PolygonConditionFusion
-from .gauge_encoder import GaugeScaleEncoder
 from .polygon_encoder import PolygonEncoder
 
 FILM_HOOK_PATHS: Mapping[str, str] = {
@@ -31,16 +32,6 @@ FILM_HOOK_PATHS: Mapping[str, str] = {
 }
 
 SIDE_DIM = 128
-
-
-def _check_lambda_max(value) -> float:
-    """lambda_max must be a finite positive number; inference depends on it."""
-    if value is None:
-        raise ValueError("the side-branch checkpoint carries no lambda_max")
-    value = float(value)
-    if not math.isfinite(value) or value <= 0.0:
-        raise ValueError(f"lambda_max must be a finite positive number, got {value}")
-    return value
 
 
 def add_dipper_to_path() -> Optional[Path]:
@@ -69,12 +60,9 @@ class GaugeDiPPERPolicy(nn.Module):
         self.base = base
         self.side_dim = int(side_dim)
         self.polygon_encoder = PolygonEncoder(token_dim=side_dim)
-        self.gauge_encoder = GaugeScaleEncoder(token_dim=side_dim)
-        self.fusion = PolygonConditionFusion(token_dim=side_dim)
         self.film = PolygonFiLM(scales=scales, token_dim=side_dim)
 
         self._base_frozen = False
-        self.lambda_max: Optional[float] = None
         self._side: Optional[torch.Tensor] = None
         self._gate: Optional[torch.Tensor] = None
         self._handles = []
@@ -87,9 +75,7 @@ class GaugeDiPPERPolicy(nn.Module):
                         side_checkpoint: Optional[str | Path] = None, **kwargs) -> "GaugeDiPPERPolicy":
         """Build the policy from the original DiPPeR weights.
 
-        `side_checkpoint` optionally restores a trained Gauge side branch; the
-        `lambda_max` stored with it is returned by `load_side_branch`, kept on
-        `policy.lambda_max` and must be reused at inference.
+        `side_checkpoint` optionally restores a trained Gauge side branch.
         """
         policy = cls(load_base_policy(checkpoint, device=device), **kwargs)
         if side_checkpoint is not None:
@@ -116,14 +102,12 @@ class GaugeDiPPERPolicy(nn.Module):
                         mask: torch.Tensor) -> torch.Tensor:
         return self.polygon_encoder(A, bias, centre, mask)
 
-    def build_side(self, polygon_features: torch.Tensor, gauge_scale_code: torch.Tensor) -> torch.Tensor:
-        length = polygon_features.shape[1]
-        token = self.gauge_encoder(gauge_scale_code)
-        return self.fusion(polygon_features, token, length)
+    def build_side(self, polygon_features: torch.Tensor) -> torch.Tensor:
+        """The side token is the polygon token: the Gauge scale is fixed."""
+        return polygon_features
 
     def forward(self, sample: torch.Tensor, timestep, obs_cond: Optional[torch.Tensor] = None,
                 polygon_features: Optional[torch.Tensor] = None,
-                gauge_scale_code: Optional[torch.Tensor] = None,
                 polygon_gate=None,
                 region_A: Optional[torch.Tensor] = None,
                 region_bias: Optional[torch.Tensor] = None,
@@ -135,8 +119,7 @@ class GaugeDiPPERPolicy(nn.Module):
                 side: bool = True) -> torch.Tensor:
         """Predict the latent noise, optionally modulated by the polygon side branch.
 
-        Either pass `polygon_features` (B, 180, 128) or the region tensors, and
-        `gauge_scale_code` as the (B, 2) or (B,) Gauge scale code. With
+        Either pass `polygon_features` (B, 180, 128) or the region tensors. With
         `side=False` the polygon branch is skipped completely and the plain base
         network is called, which is the baseline DiPPeR path.
         """
@@ -153,14 +136,10 @@ class GaugeDiPPERPolicy(nn.Module):
                 raise ValueError("provide polygon_features or region_A/region_bias/region_centre/region_mask")
             polygon_features = self.region_features(region_A, region_bias, region_centre, region_mask)
 
-        if gauge_scale_code is None:
-            raise ValueError("gauge_scale_code is required for the side branch")
-        code = torch.as_tensor(gauge_scale_code, dtype=sample.dtype, device=sample.device)
-        if code.shape[-1] != 2 and code.ndim >= 2:
-            code = code.reshape(-1, 2)
-
-        self._side = self.build_side(polygon_features, code)
-        gate = polygon_gate if polygon_gate is not None else code.new_ones(code.shape[0])
+        self._side = self.build_side(polygon_features)
+        gate = polygon_gate
+        if gate is None:
+            gate = torch.ones(sample.shape[0], dtype=sample.dtype, device=sample.device)
         self._gate = torch.as_tensor(gate, dtype=sample.dtype, device=sample.device)
         if self._gate.ndim == 0:
             self._gate = self._gate.view(1)
@@ -187,26 +166,21 @@ class GaugeDiPPERPolicy(nn.Module):
 
     def trainable_parameters(self):
         """Parameters the Gauge training entry is allowed to update: the side branch."""
-        for module in (self.polygon_encoder, self.gauge_encoder, self.fusion, self.film):
+        for module in (self.polygon_encoder, self.film):
             yield from module.parameters()
 
-    def save_side_branch(self, path: str | Path, lambda_max: float) -> Path:
-        """Save only the Gauge side branch, together with the lambda_max it was trained with.
-
-        `lambda_max` is mandatory: inference has to reuse the value the branch was
-        trained with, so it is never optional.
-        """
+    def save_side_branch(self, path: str | Path) -> Path:
+        """Save only the Gauge side branch: the polygon encoder and the FiLM heads."""
         payload = {
             "state_dict": {name: tensor.detach().cpu()
                            for name, tensor in self.state_dict().items()
                            if not name.startswith("base.")},
-            "lambda_max": _check_lambda_max(lambda_max),
         }
         torch.save(payload, str(path))
         return Path(path)
 
-    def load_side_branch(self, checkpoint: str | Path, strict: bool = True) -> Optional[float]:
-        """Restore a trained Gauge side branch and return its lambda_max.
+    def load_side_branch(self, checkpoint: str | Path, strict: bool = True) -> None:
+        """Restore a trained Gauge side branch.
 
         The checkpoint must contain exactly the side-branch parameters: no
         `base.*` entry is accepted, and a missing or unexpected parameter raises
@@ -247,15 +221,11 @@ class GaugeDiPPERPolicy(nn.Module):
         for name, tensor in self.base.state_dict().items():
             if not torch.equal(tensor, base_before[name]):
                 raise RuntimeError(f"loading the side branch changed base parameter {name}")
-        stored = payload.get("lambda_max") if isinstance(payload, dict) else None
-        self.lambda_max = _check_lambda_max(stored)
-        return self.lambda_max
+        return None
 
     def parameter_counts(self) -> Dict[str, int]:
         total = sum(p.numel() for p in self.parameters())
         base_total = sum(p.numel() for p in self.base.parameters())
         side = sum(p.numel() for p in self.polygon_encoder.parameters()) \
-            + sum(p.numel() for p in self.gauge_encoder.parameters()) \
-            + sum(p.numel() for p in self.fusion.parameters()) \
             + sum(p.numel() for p in self.film.parameters())
         return {"base": base_total, "side": side, "total": total}

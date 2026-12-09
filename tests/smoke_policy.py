@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from safety_diffusion.data import MazeDataset
-from safety_diffusion.gauge import calibrate_lambda_max, gauge_scale_code, gauge_values
+from safety_diffusion.gauge import gauge_values
 from safety_diffusion.geometry import build_region_sequence
 from safety_diffusion.geometry.halfspaces import to_unit_box
 from safety_diffusion.models import GaugeDiPPERPolicy
@@ -41,7 +41,7 @@ def main() -> int:
 
     gt = fixed_count_stations(traj + 5.0, 180)
     g = gauge_values(gt, seq.centre, seq.A, seq.bias, seq.mask)
-    print("gauge of gt: max %.4f, lambda_max %.3f" % (g.max(), calibrate_lambda_max(g)))
+    print("gauge of gt: max %.4f" % g.max())
 
     start = time.time()
     policy = GaugeDiPPERPolicy.from_checkpoint(CHECKPOINT, device="cpu")
@@ -57,19 +57,17 @@ def main() -> int:
     with torch.no_grad():
         base_out = policy.base.predict_noise(sample, timestep, policy.encode_obs(image, coords, coords))
 
-        code_zero = torch.zeros(2, 2)
         gate_zero = torch.zeros(2)
         out_gate0 = policy(sample=sample, timestep=timestep, obs_cond=None, image=image,
                            start=coords, goal=coords,
                            region_A=A, region_bias=bias, region_centre=centre, region_mask=mask,
-                           gauge_scale_code=code_zero, polygon_gate=gate_zero)
+                           polygon_gate=gate_zero)
 
-        code = torch.tensor([gauge_scale_code(50, 68.4)] * 2)
         gate_one = torch.ones(2)
         out_zeroinit = policy(sample=sample, timestep=timestep, obs_cond=None, image=image,
                              start=coords, goal=coords,
                              region_A=A, region_bias=bias, region_centre=centre, region_mask=mask,
-                             gauge_scale_code=code, polygon_gate=gate_one)
+                             polygon_gate=gate_one)
 
         with torch.no_grad():
             for head in policy.film.heads.values():
@@ -77,7 +75,7 @@ def main() -> int:
         out_perturbed = policy(sample=sample, timestep=timestep, obs_cond=None, image=image,
                                start=coords, goal=coords,
                                region_A=A, region_bias=bias, region_centre=centre, region_mask=mask,
-                               gauge_scale_code=code, polygon_gate=gate_one)
+                               polygon_gate=gate_one)
 
     print("shape", tuple(out_gate0.shape))
     print("|gate=0 - base| %.3e" % float((out_gate0 - base_out).abs().max()))

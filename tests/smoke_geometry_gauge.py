@@ -12,13 +12,13 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from safety_diffusion.data import MazeDataset
 from safety_diffusion.gauge import (
-    calibrate_lambda_max,
+    GUIDANCE_STEPS,
     forward_map,
-    gauge_scale_code,
     gauge_values,
     gt_margins,
     inverse_map,
     lambda_of,
+    polygon_gate,
 )
 from safety_diffusion.geometry import build_region_sequence
 from safety_diffusion.sampling import NeuralIRISAdapter, fixed_count_stations
@@ -54,17 +54,19 @@ def main() -> int:
     print("gt g:", "min %.4f median %.4f max %.4f" % (g.min(), np.median(g), g.max()))
     print("gt margin positives", int((margins > 0).sum()), "/", margins.size)
 
-    lam_max = calibrate_lambda_max(g, quantile=0.99, relative_shrink=0.01)
-    print("lambda_max %.3f" % lam_max)
-    lam = np.full(gt.shape[0], lambda_of(50, lam_max))
+    lam = np.full(gt.shape[0], lambda_of(50))
+    print("constrained lambda %.3f" % lam[0])
     x, stats = inverse_map(gt, seq.centre, seq.A, seq.bias, lam, seq.mask)
     back = forward_map(x, seq.centre, seq.A, seq.bias, lam, seq.mask)
     print("round trip max error %.3e" % float(np.abs(back - gt).max()))
     print("inverse stats", round(stats.denominator_min, 4), round(stats.amplification_max, 4), stats.valid)
 
-    code = [gauge_scale_code(n, lam_max) for n in (0, 10, 50, 89, 99)]
-    print("scale codes (n=0,10,50,89,99):", [(round(a, 4), b) for a, b in code])
-    assert code[0] == (0.0, 0.0) and code[-1] == (0.0, 1.0)
+    phases = [(polygon_gate(n), lambda_of(n)) for n in (0, GUIDANCE_STEPS - 1, GUIDANCE_STEPS, 99)]
+    print("gate/lambda (n=0,19,20,99):", phases)
+    assert phases[0] == (0.0, float("inf"))
+    assert phases[1] == (0.0, float("inf"))
+    assert phases[2] == (1.0, 1.0)
+    assert phases[3] == (1.0, 1.0)
     return 0
 
 

@@ -1,106 +1,69 @@
-"""The lambda(n) / m_P(n) schedule and the Gauge scale code.
+"""The two-phase Gauge schedule: unconstrained guidance, then a fixed constraint.
 
 Reverse index `n = 0..99`, diffusion timestep `t = 99 - n`.
-Phases: guidance `n < 10` (lambda = inf, gate 0), contraction `10 <= n < 90`,
-refinement `n >= 90` (lambda = 1, gate 1).
 
-The applied lambda is tied to the gate that scales the Polygon-FiLM modulation,
-so the Gauge map and the branch that has to compensate for it switch on
-together: see `lambda_of`.
+* guidance, `n < GUIDANCE_STEPS`: `lambda = +inf`, so the Gauge map is the identity
+  and the latent is the physical trajectory; the Polygon-FiLM gate is 0 and the
+  frozen base network runs on its own.
+* constrained diffusion, `n >= GUIDANCE_STEPS`: `lambda = 1` and the gate is 1.
+
+The constraint is switched on once and then stays fixed, so the Gauge map only
+appears as the network input `x_t = F_{P,1}(z_t)` and as the final decode
+`X = F_{P,1}(z)`. There is no time-varying lambda and no scale code any more.
 """
 
 from __future__ import annotations
 
-from typing import Dict, Optional, Tuple
+from typing import Dict
 
 import numpy as np
 
 NUM_TIMESTEPS = 100
-GUIDANCE_STEPS = 10
-CONTRACTION_END = 90
-CONTRACTION_SPAN = CONTRACTION_END - GUIDANCE_STEPS - 1   # 79, maps n=10..89 to u in [0, 1]
+GUIDANCE_STEPS = 20
+CONSTRAINED_LAMBDA = 1.0
 
 
-def smoothstep(u: float) -> float:
-    """S(u) = 6u^5 - 15u^4 + 10u^3, clipped to [0, 1]."""
-    u = float(np.clip(u, 0.0, 1.0))
-    return float(6.0 * u**5 - 15.0 * u**4 + 10.0 * u**3)
+def reverse_index(t: int) -> int:
+    """n = 99 - t for the 100-step schedule."""
+    return (NUM_TIMESTEPS - 1) - int(t)
+
+
+def is_guidance(n: int) -> bool:
+    """True while the constraint is off."""
+    return int(n) < GUIDANCE_STEPS
 
 
 def polygon_gate(n: int) -> float:
-    """m_P(n): the single gate of both the FiLM modulation and the Gauge schedule."""
-    n = int(n)
-    if n < GUIDANCE_STEPS:
-        return 0.0
-    if n >= CONTRACTION_END:
-        return 1.0
-    return smoothstep((n - GUIDANCE_STEPS) / CONTRACTION_SPAN)
+    """m_P(n): the binary switch of the Polygon-FiLM modulation."""
+    return 0.0 if is_guidance(n) else 1.0
 
 
-def lambda_of(n: int, lambda_max: float) -> float:
-    """lambda(n) = lambda_max ** (1 - m_P(n)) / m_P(n); +inf while m_P(n) = 0.
-
-    `forward_map` compresses a point by `1 / (1 + g / lambda)`, so the strength of
-    the map is `g / lambda`. Dividing the V7 target `lambda_max ** (1 - m_P)` by the
-    same gate `m_P` that scales the Polygon-FiLM modulation keeps the map exactly
-    as strong as the branch that has to compensate for it:
-
-    * `m_P = 0` (guidance and `n = 10`) -> lambda = +inf, the map is the identity
-      and the branch is off, so no coordinate is distorted behind the network's back;
-    * `m_P = 1` (`n >= 90`) -> lambda = 1, the design value of the refinement phase;
-    * in between the compression `g / lambda = g * m_P / lambda_max ** (1 - m_P)`
-      grows with the gate and never exceeds it for `g <= 1`.
-
-    Training (`build_gauge_step`) and inference read this one function, so the
-    network input distribution stays the same on both sides.
-    """
-    n = int(n)
-    gate = polygon_gate(n)
-    if gate <= 0.0:
-        return float("inf")
-    return float(lambda_max) ** (1.0 - gate) / gate
+def lambda_of(n: int) -> float:
+    """+inf during guidance (identity map), the fixed 1 in the constrained phase."""
+    return float("inf") if is_guidance(n) else CONSTRAINED_LAMBDA
 
 
-def lambda_array(lambda_max: float) -> np.ndarray:
-    return np.array([lambda_of(n, lambda_max) for n in range(NUM_TIMESTEPS)], dtype=np.float64)
+def constrained_timesteps() -> np.ndarray:
+    """Diffusion timesteps of the constrained phase, the only ones training samples."""
+    return np.arange(0, NUM_TIMESTEPS - GUIDANCE_STEPS, dtype=np.int64)
 
 
-def gauge_scale_code(n: int, lambda_max: float) -> Tuple[float, float]:
-    """r_lambda = [log(lambda(n)) / log(lambda_max), a_lambda].
-
-    `a_lambda` is 0 whenever lambda is +inf, so the scale branch is inactive while
-    the Gauge map is the identity. `ell` is the log ratio of the applied lambda and
-    exceeds 1 in the early contraction, where the map is still almost the identity.
-    """
-    n = int(n)
-    lam = lambda_of(n, lambda_max)
-    if not np.isfinite(lam):
-        return 0.0, 0.0
-    ell = float(np.log(lam) / np.log(lambda_max)) if lambda_max > 1.0 else 0.0
-    return ell, 1.0
-
-
-def calibrate_lambda_max(gauge_values: np.ndarray, quantile: float = 0.99,
-                         relative_shrink: float = 0.01) -> float:
-    """lambda_max >= Q_quantile(g) / relative_shrink.
-
-    A point with g = G is pulled to a relative shrink rho = g / (lambda + g); with
-    the default 1 % target and the 99th percentile point this gives 99 * G_0.99.
-    """
-    values = np.abs(np.asarray(gauge_values, dtype=np.float64)).ravel()
-    if values.size == 0:
-        raise ValueError("cannot calibrate lambda_max from an empty array")
-    g_high = float(np.quantile(values, quantile))
-    if g_high <= 0.0:
-        return 1.0
-    return float(max(g_high / relative_shrink, 1.0 + 1e-6))
+def phase_table() -> Dict[str, float]:
+    """A short human-readable summary of the schedule, used by reports."""
+    return {
+        "num_timesteps": NUM_TIMESTEPS,
+        "guidance_steps": GUIDANCE_STEPS,
+        "switch_timestep": NUM_TIMESTEPS - GUIDANCE_STEPS,
+        "constrained_lambda": CONSTRAINED_LAMBDA,
+        "gate_guidance": polygon_gate(0),
+        "gate_constrained": polygon_gate(GUIDANCE_STEPS),
+    }
 
 
 def diffusion_schedule(num_train_timesteps: int = NUM_TIMESTEPS, device: str = "cpu") -> Dict[str, np.ndarray]:
     """Squared-cosine schedule, taken from DiPPeR when importable.
 
-    Returns numpy arrays `betas` and `alphas_cumprod` of length
-    `num_train_timesteps`.
+    Returns numpy arrays `betas` and `alphas_cumprod`.
     """
     try:
         import sys
@@ -130,19 +93,4 @@ def diffusion_schedule(num_train_timesteps: int = NUM_TIMESTEPS, device: str = "
     return {
         "betas": np.clip(betas, 0.0, 0.999),
         "alphas_cumprod": np.clip(alpha_bar, 0.0, 1.0),
-    }
-
-
-def phase_table(lambda_max: float) -> Dict[str, Optional[float]]:
-    """A short human-readable summary of the schedule, used by reports."""
-    lam = lambda_array(lambda_max)
-    return {
-        "lambda_max": float(lambda_max),
-        "lambda_n10": float(lam[GUIDANCE_STEPS]),      # +inf: the gate is still 0
-        "lambda_n50": float(lam[50]),
-        "lambda_n89": float(lam[CONTRACTION_END - 1]),
-        "lambda_n99": float(lam[-1]),
-        "gate_n10": polygon_gate(10),
-        "gate_n50": polygon_gate(50),
-        "gate_n89": polygon_gate(89),
     }

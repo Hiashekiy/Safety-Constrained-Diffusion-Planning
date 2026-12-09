@@ -1,20 +1,23 @@
-"""One training step of the Gauge latent diffusion objective.
+"""One training step of the fixed-constraint Gauge latent diffusion objective.
 
-`X_GT` lives in the unit box. For a sampled timestep `t` (reverse index
-`n = 99 - t`) the target latent is `Z_0 = F^{-1}_{P, lambda(n)}(X_GT)`, the
-network sees `X_t = F_{P, lambda(n)}(Z_t)`, and the only loss is the noise MSE.
-The label epsilon is never Gauge-transformed.
+`X_GT` lives in the unit box. The clean latent label is the fixed
+`Z_0 = F^{-1}_{P,1}(X_GT)`, the same for every timestep; the network sees
+`X_t = F_{P,1}(Z_t)` with `Z_t = sqrt(alpha_bar_t) Z_0 + sqrt(1 - alpha_bar_t) eps`,
+and the only loss is the noise MSE. The label epsilon is never Gauge-transformed.
+
+Only the constrained phase is trained: a timestep whose reverse index is below
+`GUIDANCE_STEPS` runs the frozen base network alone, so it is rejected here.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Optional
 
 import numpy as np
 
 from ..gauge.mapping import forward_map, inverse_map
-from ..gauge.schedule import NUM_TIMESTEPS, gauge_scale_code, lambda_of, polygon_gate
+from ..gauge.schedule import CONSTRAINED_LAMBDA, GUIDANCE_STEPS, NUM_TIMESTEPS, polygon_gate
 
 
 @dataclass
@@ -24,18 +27,16 @@ class GaugeStep:
     sample: np.ndarray              # (B, 180, 2) X_t, network input
     timestep: np.ndarray            # (B,) diffusion timestep
     target: np.ndarray              # (B, 180, 2) epsilon_t
-    gauge_scale_code: np.ndarray    # (B, 2)
-    polygon_gate: np.ndarray        # (B,)
-    lambda_value: np.ndarray        # (B,) inf during guidance
+    polygon_gate: np.ndarray        # (B,) 1 for the whole constrained phase
     latent: np.ndarray              # (B, 180, 2) Z_t
     diagnostics: Dict[str, Any] = field(default_factory=dict)
 
 
 def build_gauge_step(gt: np.ndarray, A: np.ndarray, bias: np.ndarray, centre: np.ndarray,
-                     mask: np.ndarray, timestep: np.ndarray, lambda_max: float,
-                     alphas_cumprod: np.ndarray, rng: Optional[np.random.Generator] = None,
+                     mask: np.ndarray, timestep: np.ndarray, alphas_cumprod: np.ndarray,
+                     rng: Optional[np.random.Generator] = None,
                      strict: bool = True) -> GaugeStep:
-    """Inverse-map the GT, add noise in the latent, forward-map the network input."""
+    """Inverse-map the GT at the fixed lambda = 1, add noise in the latent, map the input."""
     rng = rng or np.random.default_rng()
     alphas_cumprod = np.asarray(alphas_cumprod, dtype=np.float64)
     if len(alphas_cumprod) != NUM_TIMESTEPS:
@@ -50,24 +51,29 @@ def build_gauge_step(gt: np.ndarray, A: np.ndarray, bias: np.ndarray, centre: np
         timestep = np.repeat(timestep, batch)
 
     reverse = (NUM_TIMESTEPS - 1) - timestep
-    lam = np.array([lambda_of(int(n), lambda_max) for n in reverse], dtype=np.float64)
+    guidance = reverse < GUIDANCE_STEPS
+    if np.any(guidance):
+        raise ValueError(
+            "build_gauge_step only trains the constrained phase; timesteps "
+            f"{timestep[guidance].tolist()} have a reverse index below {GUIDANCE_STEPS}"
+        )
     gate = np.array([polygon_gate(int(n)) for n in reverse], dtype=np.float64)
-    code = np.array([gauge_scale_code(int(n), lambda_max) for n in reverse], dtype=np.float64)
 
-    z0, inverse_stats = inverse_map(gt, centre, A, bias, lam, mask, strict=strict)
-    alpha = np.asarray(alphas_cumprod, dtype=np.float64)[timestep]
+    z0, inverse_stats = inverse_map(gt, centre, A, bias, CONSTRAINED_LAMBDA, mask, strict=strict)
+    alpha = alphas_cumprod[timestep]
     eps = rng.standard_normal(size=gt.shape)
     z_t = np.sqrt(alpha)[:, None, None] * z0 + np.sqrt(1.0 - alpha)[:, None, None] * eps
-    x_t = forward_map(z_t, centre, A, bias, lam, mask)
+    x_t = forward_map(z_t, centre, A, bias, CONSTRAINED_LAMBDA, mask)
 
     diagnostics = {
         "inverse_denominator_min": inverse_stats.denominator_min,
         "inverse_amplification_max": inverse_stats.amplification_max,
         "inverse_valid": inverse_stats.valid,
+        "latent_abs_max": float(np.abs(z0).max()),
     }
     return GaugeStep(
-        sample=x_t, timestep=timestep, target=eps, gauge_scale_code=code,
-        polygon_gate=gate, lambda_value=lam, latent=z_t, diagnostics=diagnostics,
+        sample=x_t, timestep=timestep, target=eps, polygon_gate=gate, latent=z_t,
+        diagnostics=diagnostics,
     )
 
 
