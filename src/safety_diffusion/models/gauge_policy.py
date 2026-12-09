@@ -9,6 +9,7 @@ base output bit for bit.
 
 from __future__ import annotations
 
+import math
 import sys
 from pathlib import Path
 from typing import Dict, Mapping, Optional, Tuple
@@ -30,6 +31,16 @@ FILM_HOOK_PATHS: Mapping[str, str] = {
 }
 
 SIDE_DIM = 128
+
+
+def _check_lambda_max(value) -> float:
+    """lambda_max must be a finite positive number; inference depends on it."""
+    if value is None:
+        raise ValueError("the side-branch checkpoint carries no lambda_max")
+    value = float(value)
+    if not math.isfinite(value) or value <= 0.0:
+        raise ValueError(f"lambda_max must be a finite positive number, got {value}")
+    return value
 
 
 def add_dipper_to_path() -> Optional[Path]:
@@ -63,6 +74,7 @@ class GaugeDiPPERPolicy(nn.Module):
         self.film = PolygonFiLM(scales=scales, token_dim=side_dim)
 
         self._base_frozen = False
+        self.lambda_max: Optional[float] = None
         self._side: Optional[torch.Tensor] = None
         self._gate: Optional[torch.Tensor] = None
         self._handles = []
@@ -76,8 +88,8 @@ class GaugeDiPPERPolicy(nn.Module):
         """Build the policy from the original DiPPeR weights.
 
         `side_checkpoint` optionally restores a trained Gauge side branch; the
-        `lambda_max` stored with it is returned by `load_side_branch` and must be
-        reused at inference.
+        `lambda_max` stored with it is returned by `load_side_branch`, kept on
+        `policy.lambda_max` and must be reused at inference.
         """
         policy = cls(load_base_policy(checkpoint, device=device), **kwargs)
         if side_checkpoint is not None:
@@ -178,13 +190,17 @@ class GaugeDiPPERPolicy(nn.Module):
         for module in (self.polygon_encoder, self.gauge_encoder, self.fusion, self.film):
             yield from module.parameters()
 
-    def save_side_branch(self, path: str | Path, lambda_max: Optional[float] = None) -> Path:
-        """Save only the Gauge side branch, together with the lambda_max it was trained with."""
+    def save_side_branch(self, path: str | Path, lambda_max: float) -> Path:
+        """Save only the Gauge side branch, together with the lambda_max it was trained with.
+
+        `lambda_max` is mandatory: inference has to reuse the value the branch was
+        trained with, so it is never optional.
+        """
         payload = {
             "state_dict": {name: tensor.detach().cpu()
                            for name, tensor in self.state_dict().items()
                            if not name.startswith("base.")},
-            "lambda_max": None if lambda_max is None else float(lambda_max),
+            "lambda_max": _check_lambda_max(lambda_max),
         }
         torch.save(payload, str(path))
         return Path(path)
@@ -231,7 +247,9 @@ class GaugeDiPPERPolicy(nn.Module):
         for name, tensor in self.base.state_dict().items():
             if not torch.equal(tensor, base_before[name]):
                 raise RuntimeError(f"loading the side branch changed base parameter {name}")
-        return payload.get("lambda_max") if isinstance(payload, dict) else None
+        stored = payload.get("lambda_max") if isinstance(payload, dict) else None
+        self.lambda_max = _check_lambda_max(stored)
+        return self.lambda_max
 
     def parameter_counts(self) -> Dict[str, int]:
         total = sum(p.numel() for p in self.parameters())

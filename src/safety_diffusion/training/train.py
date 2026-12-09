@@ -88,6 +88,22 @@ def _as_tensor(array, device: str, dtype=torch.float32) -> torch.Tensor:
     return torch.as_tensor(np.asarray(array), dtype=dtype, device=device)
 
 
+def _fingerprint(module: torch.nn.Module) -> float:
+    """Cheap checksum of every tensor of a module, to prove it did not move."""
+    total = 0.0
+    for tensor in module.state_dict().values():
+        total += float(tensor.detach().double().abs().sum())
+    return total
+
+
+def _side_delta(parameters, reference) -> float:
+    """L2 distance between the current side-branch parameters and a saved copy."""
+    total = 0.0
+    for parameter, before in zip(parameters, reference):
+        total += float(((parameter.detach() - before) ** 2).sum())
+    return float(np.sqrt(total))
+
+
 def train_step(policy: GaugeDiPPERPolicy, optimizer: torch.optim.Optimizer,
                batch: Dict[str, np.ndarray], lambda_max: float,
                alphas_cumprod: np.ndarray, rng: np.random.Generator,
@@ -119,9 +135,12 @@ def train_step(policy: GaugeDiPPERPolicy, optimizer: torch.optim.Optimizer,
     loss = noise_mse(prediction, _as_tensor(step.target, device))
     optimizer.zero_grad(set_to_none=True)
     loss.backward()
+    grads = [parameter.grad.detach() for parameter in policy.trainable_parameters()
+             if parameter.grad is not None]
+    grad_norm = float(torch.sqrt(sum((g ** 2).sum() for g in grads))) if grads else 0.0
     optimizer.step()
-    return {"loss": float(loss.detach().cpu()), "timestep": step.timestep.tolist(),
-            "diagnostics": step.diagnostics}
+    return {"loss": float(loss.detach().cpu()), "grad_norm": grad_norm,
+            "timestep": step.timestep.tolist(), "diagnostics": step.diagnostics}
 
 
 def build_training_samples(pairs: Sequence[tuple[int, int]], dataset=None, adapter=None,
@@ -178,8 +197,11 @@ def train(config: TrainConfig, dataset=None, adapter=None,
     policy = GaugeDiPPERPolicy.from_checkpoint(config.checkpoint, device=device)
     policy.freeze_base()
     policy.train()
-    optimizer = torch.optim.Adam(list(policy.trainable_parameters()), lr=config.learning_rate)
+    trainable = list(policy.trainable_parameters())
+    optimizer = torch.optim.Adam(trainable, lr=config.learning_rate)
     alphas_cumprod = diffusion_schedule(NUM_TIMESTEPS)["alphas_cumprod"]
+    base_before = _fingerprint(policy.base)
+    side_before = [parameter.detach().clone() for parameter in trainable]
 
     order = np.arange(len(samples))
     history: List[Dict[str, Any]] = []
@@ -199,6 +221,7 @@ def train(config: TrainConfig, dataset=None, adapter=None,
     output_dir.mkdir(parents=True, exist_ok=True)
     side_path = output_dir / "gauge_side_branch.pt"
     policy.save_side_branch(side_path, lambda_max=float(lambda_max))
+    base_after = _fingerprint(policy.base)
     summary = {
         "lambda_max": float(lambda_max),
         "samples": len(samples),
@@ -206,6 +229,10 @@ def train(config: TrainConfig, dataset=None, adapter=None,
         "rejected": rejected,
         "steps": history,
         "frozen_base": True,
+        "base_fingerprint_before": base_before,
+        "base_fingerprint_after": base_after,
+        "base_unchanged": base_before == base_after,
+        "side_param_delta_l2": _side_delta(trainable, side_before),
         "side_branch": str(side_path),
         "parameter_counts": policy.parameter_counts(),
     }

@@ -158,6 +158,15 @@ def test_successful_snap_stays_in_the_map_frame_and_lands_on_a_free_cell_centre(
     assert abs(snapped[0, 1] - stations[0, 1]) <= 0.35
 
 
+def test_boundary_touching_cell_is_detected():
+    # min_x = min_y = 4.5 falls exactly on a cell boundary, so the cell to the left
+    # only touches the polygon edge.
+    region = _square(np.array([5.0, 5.0]), 0.5)
+    blocked = _free_map()
+    blocked[50, 44] = 1
+    assert _is_obstacle_free(region, blocked, 0.1) is False
+
+
 def test_interior_obstacle_cell_is_detected():
     region = _square(np.array([5.05, 5.05]), 0.5)
     free = _free_map()

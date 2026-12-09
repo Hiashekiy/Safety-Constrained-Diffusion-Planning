@@ -69,6 +69,12 @@ class MapResolver:
     def map_path(self, mid: int) -> Path:
         return self.data_dir / f"maze_occu_{mid}.png"
 
+    def clear_cache(self) -> None:
+        """Drop the cached maps; a full-dataset build would otherwise hold every map."""
+        self._cost.clear()
+        self._cond.clear()
+        self._occ.clear()
+
     def cost(self, mid: int) -> np.ndarray:
         """Raw occupancy cost grid in 0..100 (0 free, 100 wall), original values kept."""
         if mid not in self._cost:

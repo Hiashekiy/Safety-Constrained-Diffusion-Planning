@@ -223,6 +223,23 @@ def test_load_side_branch_rejects_base_and_unknown_parameters(tmp_path):
         policy.load_side_branch(incomplete)
 
 
+def test_side_branch_requires_a_valid_lambda_max(tmp_path):
+    policy = _policy()
+    with pytest.raises(ValueError):
+        policy.save_side_branch(tmp_path / "none.pt", lambda_max=None)
+    with pytest.raises(ValueError):
+        policy.save_side_branch(tmp_path / "zero.pt", lambda_max=0.0)
+    with pytest.raises(ValueError):
+        policy.save_side_branch(tmp_path / "inf.pt", lambda_max=float("inf"))
+
+    good = {name: tensor.detach().clone()
+            for name, tensor in policy.state_dict().items() if not name.startswith("base.")}
+    without = tmp_path / "without_lambda.pt"
+    torch.save({"state_dict": good}, without)
+    with pytest.raises(ValueError, match="lambda_max"):
+        policy.load_side_branch(without)
+
+
 def test_loading_the_side_branch_leaves_the_base_untouched(tmp_path):
     policy = _policy()
     base_before = {k: v.clone() for k, v in policy.base.state_dict().items()}

@@ -126,10 +126,13 @@ def _is_obstacle_free(region: Region, blocked: np.ndarray, resolution_m: float) 
     min_x, min_y, max_x, max_y = polygon.bounds
     if min_x < 0.0 or min_y < 0.0 or max_x > width * resolution_m or max_y > height * resolution_m:
         return False
-    c0 = max(int(np.floor(min_x / resolution_m)), 0)
-    c1 = min(int(np.floor(max_x / resolution_m)), width - 1)
-    r0 = max(int(np.floor(min_y / resolution_m)), 0)
-    r1 = min(int(np.floor(max_y / resolution_m)), height - 1)
+    # One extra cell on every side: a polygon bound that lies exactly on a cell
+    # boundary still touches the neighbouring cell, and intersects() counts that
+    # as unsafe, so that neighbour has to be enumerated.
+    c0 = max(int(np.floor(min_x / resolution_m)) - 1, 0)
+    c1 = min(int(np.floor(max_x / resolution_m)) + 1, width - 1)
+    r0 = max(int(np.floor(min_y / resolution_m)) - 1, 0)
+    r1 = min(int(np.floor(max_y / resolution_m)) + 1, height - 1)
     for row in range(r0, r1 + 1):
         for col in range(c0, c1 + 1):
             if blocked[row, col] <= 0:

@@ -20,6 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from safety_diffusion.data import MazeDataset
+from safety_diffusion.data.traj_map import wall_hits
 from safety_diffusion.gauge import calibrate_lambda_max, diffusion_schedule, gauge_values
 from safety_diffusion.models import GaugeDiPPERPolicy
 from safety_diffusion.sampling import NeuralIRISAdapter
@@ -38,29 +39,20 @@ def evaluate(trajectory: np.ndarray, guide, regions, blocked: np.ndarray,
     A, bias, centre, mask = regions
     g = gauge_values(trajectory, centre, A, bias, mask)
     world = (trajectory[0] + 1.0) * 5.0
-    cols = np.floor(world[:, 0] / RESOLUTION_M).astype(int)
-    rows = np.floor(world[:, 1] / RESOLUTION_M).astype(int)
-    inside = (cols >= 0) & (cols < blocked.shape[1]) & (rows >= 0) & (rows < blocked.shape[0])
-    walls = np.zeros(len(world), dtype=bool)
-    walls[inside] = blocked[rows[inside], cols[inside]] > 0
+    # One collision counter for the whole project: wall_hits() also counts points
+    # that left the map, which the old inline check silently dropped.
+    walls = wall_hits(blocked, world - 5.0)
     out = {
         "gauge_min": float(g.min()), "gauge_median": float(np.median(g)),
         "gauge_max": float(g.max()), "inside_fraction": float((g < 1.0).mean()),
-        "wall_hits": int(walls.sum()),
+        "wall_hits": int(walls),
         "start_error": float(np.linalg.norm(world[0] - (start_unit + 1.0) * 5.0)),
         "goal_error": float(np.linalg.norm(world[-1] - (goal_unit + 1.0) * 5.0)),
         "guide_wall_hits": 0,
         "path_length": float(np.linalg.norm(np.diff(world, axis=0), axis=1).sum()),
     }
     if guide is not None:
-        guide_world = (guide[0] + 1.0) * 5.0
-        cols_g = np.floor(guide_world[:, 0] / RESOLUTION_M).astype(int)
-        rows_g = np.floor(guide_world[:, 1] / RESOLUTION_M).astype(int)
-        ok = ((cols_g >= 0) & (cols_g < blocked.shape[1]) & (rows_g >= 0)
-              & (rows_g < blocked.shape[0]))
-        hits = np.zeros(len(guide_world), dtype=bool)
-        hits[ok] = blocked[rows_g[ok], cols_g[ok]] > 0
-        metrics_guide = int(hits.sum())
+        metrics_guide = int(wall_hits(blocked, (guide[0] + 1.0) * 5.0 - 5.0))
     else:
         metrics_guide = 0
     out["guide_wall_hits"] = metrics_guide
@@ -134,6 +126,10 @@ def main() -> int:
     dataset = MazeDataset()
     blocked, traj_m, pair = dataset.sample(args.map, args.traj)
     print(f"sample maze_{args.map} traj_{args.traj} -> map {pair[0]} ({pair[3]})")
+    if pair[3] == "unresolved" or int(pair[2]) > 0:
+        print("sample rejected: pairing status %r still has %d wall hits on map %d"
+              % (pair[3], int(pair[2]), int(pair[0])))
+        return 1
 
     adapter = NeuralIRISAdapter(crop_m=2.0, patch_size=128, device=device)
     policy = GaugeDiPPERPolicy.from_checkpoint(CHECKPOINT, device=device)
@@ -143,20 +139,21 @@ def main() -> int:
         trained_lambda = policy.load_side_branch(args.side_checkpoint)
         print("loaded side branch %s (lambda_max %s)" % (args.side_checkpoint, trained_lambda))
 
-    # calibrate lambda_max on the GT regions of this sample
-    seq_gt, _ = regions_from_guide(traj_m, blocked, adapter, stations=args.stations)
-    A_gt, bias_gt, centre_gt, mask_gt = regions_to_unit_box(seq_gt)
     gt_unit = (np.asarray(traj_m) + 5.0) / 5.0 - 1.0
-    from safety_diffusion.sampling import fixed_count_stations
-    gt_resampled = fixed_count_stations(gt_unit, 180)
-    g_gt = gauge_values(gt_resampled, centre_gt, A_gt, bias_gt, mask_gt)
-    lambda_max = calibrate_lambda_max(g_gt) * args.lambda_scale
-    print("lambda_max %.3f, gt gauge max %.4f" % (lambda_max, float(g_gt.max())))
     if trained_lambda is not None:
-        # Inference has to use the lambda_max the branch was trained with.
-        print("using the lambda_max stored with the side branch: %.3f (calibrated %.3f)"
-              % (float(trained_lambda), lambda_max))
+        # Inference must use the lambda_max the branch was trained with, so the GT
+        # region generation and calibration are skipped entirely.
         lambda_max = float(trained_lambda)
+        print("lambda_max %.3f (from the side branch checkpoint)" % lambda_max)
+    else:
+        # calibrate lambda_max on the GT regions of this sample
+        seq_gt, _ = regions_from_guide(traj_m, blocked, adapter, stations=args.stations)
+        A_gt, bias_gt, centre_gt, mask_gt = regions_to_unit_box(seq_gt)
+        from safety_diffusion.sampling import fixed_count_stations
+        gt_resampled = fixed_count_stations(gt_unit, 180)
+        g_gt = gauge_values(gt_resampled, centre_gt, A_gt, bias_gt, mask_gt)
+        lambda_max = calibrate_lambda_max(g_gt) * args.lambda_scale
+        print("lambda_max %.3f, gt gauge max %.4f" % (lambda_max, float(g_gt.max())))
 
     # The network sees the raw 0..100 occupancy cost of the paired map, exactly as
     # the training data build does; the binary grid stays for collision checks.
