@@ -9,6 +9,7 @@ import torch
 from safety_diffusion.gauge import inverse_map
 from safety_diffusion.gauge.schedule import CONSTRAINED_LAMBDA, GUIDANCE_STEPS
 from safety_diffusion.training import GaugeSampler, InverseMapFailure
+from safety_diffusion.training.inference import CLIP_SAMPLE_RANGE
 
 from conftest import square_regions
 
@@ -58,9 +59,10 @@ def _run_with_spies(sampler, image, start_t, goal_t, regions, monkeypatch):
                        "x": np.asarray(out, dtype=np.float64).copy()})
         return out
 
-    def spy_step(latent, eps, t, rng):
-        out = real_step(latent, eps, t, rng)
-        stepped.append({"t": int(t), "z": np.asarray(latent, dtype=np.float64).copy(),
+    def spy_step(latent, eps, t, rng, clip_x0=None):
+        out = real_step(latent, eps, t, rng, clip_x0=clip_x0)
+        stepped.append({"t": int(t), "clip_x0": clip_x0,
+                        "z": np.asarray(latent, dtype=np.float64).copy(),
                         "eps": np.asarray(eps, dtype=np.float64).copy(),
                         "z_next": np.asarray(out, dtype=np.float64).copy()})
         return out
@@ -162,7 +164,8 @@ def test_inverse_failure_raises_with_context(fake_policy):
     assert failure.invalid_indices
     assert failure.samples == [0, 1]
     assert failure.lam == CONSTRAINED_LAMBDA
-    assert failure.timestep == SWITCH_T - 1
+    # the endpoint latents are prepared once, right after the regions are built
+    assert failure.timestep == SWITCH_T
 
 
 def test_inverse_failure_only_marks_the_failing_sample(fake_policy):
@@ -177,9 +180,12 @@ def test_inverse_failure_only_marks_the_failing_sample(fake_policy):
     assert np.allclose(result["trajectory"][0, 0], start[0], atol=0.0)
     assert np.allclose(result["trajectory"][0, -1], goal[0], atol=0.0)
     assert result["failures"]
-    failure = result["failures"][0]
-    assert {"t", "n", "lambda", "invalid_indices", "samples"} <= set(failure)
-    assert failure["samples"] == [1]
+    # one record per invalid endpoint, not one per step
+    assert len(result["failures"]) == 2
+    for failure in result["failures"]:
+        assert {"t", "n", "lambda", "invalid_indices", "samples"} <= set(failure)
+        assert failure["samples"] == [1]
+        assert failure["t"] == SWITCH_T
 
 
 def test_record_steps_returns_every_reverse_step(fake_policy):
@@ -259,8 +265,9 @@ def test_the_constrained_loop_only_inverse_maps_the_endpoints(fake_policy, monke
     monkeypatch.setattr(inference, "inverse_map", spy)
     sampler.sample(image=image, start=start_t, goal=goal_t, seed=0,
                    region_provider=_provider(2.0))
-    assert shapes
-    assert all(shape[1] == 1 for shape in shapes), shapes[:5]
+    # the endpoint latents are computed once, after the regions exist
+    assert len(shapes) == 2, shapes
+    assert all(shape[1] == 1 for shape in shapes), shapes
 
 
 def test_guidance_steps_run_the_plain_network(fake_policy, monkeypatch):
@@ -289,11 +296,11 @@ def test_constrained_steps_map_forward_then_step_the_posterior(fake_policy, monk
     assert [entry["t"] for entry in stepped] == list(range(STEPS - 1, -1, -1))
     by_t = {call["t"]: call for call in calls}
 
-    # two forward maps per constrained step: the network input and the x0 estimate
-    assert len(mapped) == 2 * (STEPS - GUIDANCE_STEPS) + 1
+    # one forward map per constrained step (the network input) plus the final decode
+    assert len(mapped) == (STEPS - GUIDANCE_STEPS) + 1
     for offset, t in enumerate(range(SWITCH_T - 1, -1, -1)):
         entry = stepped[STEPS - 1 - t]
-        network_map = mapped[2 * offset]
+        network_map = mapped[offset]
         assert network_map["lambda"] == CONSTRAINED_LAMBDA
         assert np.allclose(entry["z"], network_map["z"])
         assert np.allclose(by_t[t]["sample"], network_map["x"])
@@ -306,7 +313,9 @@ def test_the_first_constrained_latent_comes_from_the_guidance_phase(fake_policy,
     _, mapped, stepped, _ = _run_with_spies(sampler, image, start_t, goal_t, regions, monkeypatch)
 
     z_start, z_goal, _, _ = sampler._endpoint_latents(start, goal, regions)
-    carried = stepped[STEPS - 1 - SWITCH_T]["z_next"]
+    # the latent carried out of the guidance phase, after the per-step clip
+    carried = np.clip(stepped[STEPS - 1 - SWITCH_T]["z_next"],
+                      -sampler.clip_latent, sampler.clip_latent)
     assert np.allclose(mapped[0]["z"][:, 1:-1], carried[:, 1:-1])
     assert np.allclose(mapped[0]["z"][:, 0], z_start)
     assert np.allclose(mapped[0]["z"][:, -1], z_goal)
@@ -326,6 +335,109 @@ def test_the_final_decode_happens_once_after_the_loop(fake_policy, monkeypatch):
     assert final["lambda"] == CONSTRAINED_LAMBDA
     assert np.allclose(final["z"], expected)
     assert np.allclose(final["x"], result["trajectory"])
+
+
+def test_clean_estimate_is_clipped_only_when_asked(fake_policy):
+    sampler = _sampler(fake_policy)
+    z = np.zeros((1, LENGTH, 2))
+    eps = np.full((1, LENGTH, 2), 1.0e3)
+    plain = sampler._x0_from_eps(z, eps, 50)
+    clipped = sampler._x0_from_eps(z, eps, 50, clip=CLIP_SAMPLE_RANGE)
+    assert np.abs(plain).max() > CLIP_SAMPLE_RANGE
+    assert np.allclose(clipped, np.clip(plain, -CLIP_SAMPLE_RANGE, CLIP_SAMPLE_RANGE))
+
+
+def test_guidance_steps_clip_the_clean_estimate_and_constrained_steps_do_not(fake_policy, monkeypatch):
+    image, start_t, goal_t, start, goal = _inputs()
+    sampler = _sampler(fake_policy)
+    regions = square_regions(2, LENGTH, start, goal, 2.0)
+    _, _, stepped, _ = _run_with_spies(sampler, image, start_t, goal_t, regions, monkeypatch)
+
+    guidance = [entry for entry in stepped if entry["t"] >= SWITCH_T]
+    constrained = [entry for entry in stepped if entry["t"] < SWITCH_T]
+    assert len(guidance) == GUIDANCE_STEPS
+    assert all(entry["clip_x0"] == CLIP_SAMPLE_RANGE for entry in guidance)
+    assert len(constrained) == STEPS - GUIDANCE_STEPS
+    assert all(entry["clip_x0"] is None for entry in constrained)
+
+
+def test_the_guide_is_the_clipped_clean_estimate(fake_policy, monkeypatch):
+    """A large predicted noise must not push the guide outside the unit box."""
+    image, start_t, goal_t, start, goal = _inputs()
+    sampler = _sampler(fake_policy)
+    regions = square_regions(2, LENGTH, start, goal, 2.0)
+
+    def big_eps(sample, t, obs_cond, regions_arg, gate, side):
+        return torch.full_like(sample, 50.0)
+
+    monkeypatch.setattr(sampler, "_policy_noise", big_eps)
+    result = sampler.sample(image=image, start=start_t, goal=goal_t, seed=0,
+                            region_provider=lambda guide, dev: regions)
+    assert np.abs(result["guide"]).max() <= CLIP_SAMPLE_RANGE + 1e-12
+
+
+def test_baseline_mode_applies_the_final_posterior_step(fake_policy, monkeypatch):
+    """The plain loop steps at t = 0 as well, exactly like the original DiPPeR."""
+    image, start_t, goal_t, start, goal = _inputs()
+    sampler = _sampler(fake_policy)
+    stepped = []
+    real_step = sampler._ddpm_step
+
+    def spy_step(latent, eps, t, rng, clip_x0=None):
+        out = real_step(latent, eps, t, rng, clip_x0=clip_x0)
+        stepped.append((int(t), np.asarray(out, dtype=np.float64).copy()))
+        return out
+
+    monkeypatch.setattr(sampler, "_ddpm_step", spy_step)
+    result = sampler.sample(image=image, start=start_t, goal=goal_t, seed=0, mode="baseline")
+    assert len(stepped) == STEPS
+    assert [t for t, _ in stepped] == list(range(STEPS - 1, -1, -1))
+    assert np.allclose(stepped[-1][1][:, 1:-1], result["trajectory"][:, 1:-1])
+
+
+class _FixedNoise:
+    """A stand-in generator so the injected posterior noise is exactly known."""
+
+    def __init__(self, value: float):
+        self.value = float(value)
+
+    def standard_normal(self, size):
+        return np.full(size, self.value, dtype=np.float64)
+
+
+def test_guidance_step_matches_the_original_dipper_scheduler(fake_policy):
+    """The guidance phase must reproduce DDPMScheduler.step with clip_sample=True."""
+    from safety_diffusion.models.gauge_policy import add_dipper_to_path
+
+    add_dipper_to_path()
+    from dipper.schedule import DDPMSchedule
+
+    schedule = DDPMSchedule.squaredcos_cap_v2(STEPS)
+    sampler = GaugeSampler(fake_policy,
+                           alphas_cumprod=np.asarray(schedule.alphas_cumprod, dtype=np.float64),
+                           num_timesteps=STEPS, device="cpu")
+    assert schedule.clip_sample is True
+    assert schedule.clip_sample_range == CLIP_SAMPLE_RANGE
+
+    rng = np.random.default_rng(0)
+    latent = rng.standard_normal((2, LENGTH, 2))
+    eps = rng.standard_normal((2, LENGTH, 2))
+    noise = np.ones((2, LENGTH, 2), dtype=np.float64)
+
+    unclipped_differs = False
+    for t in (99, 80, 40, 1, 0):
+        expected = schedule.step(
+            torch.as_tensor(eps, dtype=torch.float32),
+            torch.as_tensor(latent, dtype=torch.float32),
+            t, t - 1,
+            noise=torch.as_tensor(noise, dtype=torch.float32),
+        ).numpy().astype(np.float64)
+        got = sampler._ddpm_step(latent, eps, t, _FixedNoise(1.0), clip_x0=CLIP_SAMPLE_RANGE)
+        assert np.allclose(got, expected, atol=1e-4), t
+        plain = sampler._ddpm_step(latent, eps, t, _FixedNoise(1.0))
+        unclipped_differs = unclipped_differs or not np.allclose(plain, expected, atol=1e-4)
+    assert unclipped_differs, "the clip must actually change the guidance posterior"
+
 
 
 def test_baseline_mode_never_inverse_maps(fake_policy, monkeypatch):

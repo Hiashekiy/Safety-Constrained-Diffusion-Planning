@@ -4,8 +4,9 @@ Reverse index `n = 99 - t`.
 
 * guidance, `n < GUIDANCE_STEPS`: the plain DiPPeR loop in physical coordinates
   (`lambda = +inf`, the Gauge map is the identity, the Polygon-FiLM branch is off).
-  At the last guidance step the clean estimate becomes the guide and the regions
-  are built from it.
+  It follows the original DiPPeR scheduler exactly, including the `[-1, 1]` clip of
+  the clean estimate. At the last guidance step the clean estimate becomes the guide
+  and the regions are built from it.
 * constrained diffusion, `n >= GUIDANCE_STEPS`: the latent stays in the Gauge
   latent space and is advanced by the standard DDPM posterior. The Gauge map runs
   once per step to build the network input `x_t = F_{P,1}(z_t)` and once at the end
@@ -36,6 +37,14 @@ from ..gauge.schedule import CONSTRAINED_LAMBDA, GUIDANCE_STEPS, NUM_TIMESTEPS
 
 TRAJECTORY_LENGTH = 180
 SAMPLING_MODES = ("gauge", "baseline")
+CLIP_SAMPLE_RANGE = 1.0
+"""`DDPMSchedule.clip_sample_range` of the original DiPPeR scheduler.
+
+The guidance phase reproduces the original sampler, so its clean estimate is
+clipped to `[-1, 1]` before the posterior mean is formed. The constrained phase
+must not clip: its clean label `z_0 = F^{-1}_{P,1}(X_GT)` is not confined to the
+unit box, and clipping would distort the Gauge latent distribution.
+"""
 
 
 class InverseMapFailure(RuntimeError):
@@ -131,22 +140,29 @@ class GaugeSampler:
                 polygon_gate=gate,
             )
 
-    def _x0_from_eps(self, latent: np.ndarray, eps: np.ndarray, t: int) -> np.ndarray:
+    def _x0_from_eps(self, latent: np.ndarray, eps: np.ndarray, t: int,
+                     clip: Optional[float] = None) -> np.ndarray:
+        """The clean estimate, optionally clipped the way the original scheduler does."""
         alpha = self._alpha(t)
-        return (latent - np.sqrt(1.0 - alpha) * eps) / np.sqrt(alpha)
+        x0 = (latent - np.sqrt(1.0 - alpha) * eps) / np.sqrt(alpha)
+        if clip is not None:
+            x0 = np.clip(x0, -clip, clip)
+        return x0
 
     def _ddpm_step(self, latent: np.ndarray, eps: np.ndarray, t: int,
-                   rng: np.random.Generator) -> np.ndarray:
+                   rng: np.random.Generator,
+                   clip_x0: Optional[float] = None) -> np.ndarray:
         """One DDPM posterior step: z_{t-1} from z_t and the predicted noise.
 
         At `t = 0` the posterior has no variance and the step returns the clean
-        latent estimate itself.
+        latent estimate itself. `clip_x0` reproduces the original DiPPeR
+        `clip_sample`; the constrained phase leaves it unset.
         """
         beta = float(self.betas[int(t)])
         alpha_t = 1.0 - beta
         alpha_bar = self._alpha(t)
         alpha_bar_prev = self._alpha(t - 1) if t > 0 else 1.0
-        x0 = self._x0_from_eps(latent, eps, t)
+        x0 = self._x0_from_eps(latent, eps, t, clip=clip_x0)
         mean = (np.sqrt(alpha_bar_prev) * beta / (1.0 - alpha_bar)) * x0             + (np.sqrt(alpha_t) * (1.0 - alpha_bar_prev) / (1.0 - alpha_bar)) * latent
         variance = beta * (1.0 - alpha_bar_prev) / (1.0 - alpha_bar)
         if t == 0 or variance <= 0.0:
@@ -177,6 +193,23 @@ class GaugeSampler:
     @staticmethod
     def _failed_samples(stats: GaugeStats) -> List[int]:
         return sorted({int(index[0]) for index in stats.invalid_indices})
+
+    def _prepare_endpoints(self, log: SamplingLog, t: int, n: int,
+                           start: np.ndarray, goal: np.ndarray,
+                           regions_np: Tuple[np.ndarray, ...],
+                           failed: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        """Inverse-map the physical endpoints once, right after the regions exist.
+
+        The regions never change after the switch, so the endpoint latents are
+        computed here and reused by every constrained step; a failure is recorded
+        once instead of once per step.
+        """
+        z_start, z_goal, stats_start, stats_goal = self._endpoint_latents(start, goal, regions_np)
+        for stats, where in ((stats_start, "start endpoint"), (stats_goal, "goal endpoint")):
+            if not stats.valid:
+                for sample_index in self._handle_failure(log, t, n, stats, where):
+                    failed[sample_index] = True
+        return z_start, z_goal
 
     def _handle_failure(self, log: SamplingLog, t: int, n: int,
                         stats: GaugeStats, where: str) -> List[int]:
@@ -261,35 +294,33 @@ class GaugeSampler:
                 z = self._clamp_physical(z, start_np, goal_np)
                 eps = self._policy_noise(self._tensor(z), t, obs_cond, None, 0.0, side=False)
                 eps_np = eps.cpu().numpy().astype(np.float64)
-                x0_hat = self._clamp_physical(self._x0_from_eps(z, eps_np, t), start_np, goal_np)
                 entry["latent_abs_max"] = float(np.abs(z).max())
+                at_switch = mode == "gauge" and t == switch_t
+                if record_steps or at_switch:
+                    x0_hat = self._clamp_physical(
+                        self._x0_from_eps(z, eps_np, t, clip=CLIP_SAMPLE_RANGE),
+                        start_np, goal_np)
                 if record_steps:
                     trajectory_steps.append({
                         "t": int(t), "n": int(n), "stage": "guidance",
                         "lambda": float("inf"), "gate": 0.0, "x0_hat": x0_hat.copy(),
                     })
-                if mode == "gauge" and t == switch_t:
+                if at_switch:
                     guide = x0_hat.copy()
                     regions_np = region_provider(guide, self.device)
                     regions_t = tuple(torch.as_tensor(r, dtype=torch.float32, device=self.device)
                                       for r in regions_np)
+                    endpoint_latents = self._prepare_endpoints(
+                        log, t, n, start_np, goal_np, regions_np, failed)
                     entry["stage"] = "guide"
-                elif t == 0:
-                    entry["stage"] = "final"
-                    log.record(entry)
-                    break
-                z = self._ddpm_step(z, eps_np, t, rng)
+                # every step is applied, including the last one: the original DiPPeR
+                # loop steps at t = 0 as well and returns that posterior mean
+                z = self._ddpm_step(z, eps_np, t, rng, clip_x0=CLIP_SAMPLE_RANGE)
                 log.record(entry)
                 continue
 
             A, bias, centre, mask = regions_np
-            z_start, z_goal, stats_start, stats_goal = self._endpoint_latents(
-                start_np, goal_np, regions_np)
-            for stats, where in ((stats_start, "start endpoint"), (stats_goal, "goal endpoint")):
-                if not stats.valid:
-                    for sample_index in self._handle_failure(log, t, n, stats, where):
-                        failed[sample_index] = True
-            endpoint_latents = (z_start, z_goal)
+            z_start, z_goal = endpoint_latents
             live = ~failed
             z = np.array(z, dtype=np.float64, copy=True)
             z[live, 0, :] = z_start[live]
@@ -301,14 +332,16 @@ class GaugeSampler:
             x_t = forward_map(z, centre, A, bias, CONSTRAINED_LAMBDA, mask)
             eps = self._policy_noise(self._tensor(x_t), t, obs_cond, regions_t, 1.0, side=True)
             eps_np = eps.cpu().numpy().astype(np.float64)
-            x0_hat = self._clamp_physical(
-                forward_map(self._x0_from_eps(z, eps_np, t), centre, A, bias,
-                            CONSTRAINED_LAMBDA, mask),
-                start_np, goal_np)
             if record_steps:
+                # the clean estimate is decoded only for the record; it never feeds
+                # back into the latent, so it is skipped when nobody looks at it
                 trajectory_steps.append({
                     "t": int(t), "n": int(n), "stage": "gauge",
-                    "lambda": float(CONSTRAINED_LAMBDA), "gate": 1.0, "x0_hat": x0_hat.copy(),
+                    "lambda": float(CONSTRAINED_LAMBDA), "gate": 1.0,
+                    "x0_hat": self._clamp_physical(
+                        forward_map(self._x0_from_eps(z, eps_np, t), centre, A, bias,
+                                    CONSTRAINED_LAMBDA, mask),
+                        start_np, goal_np),
                 })
             entry.update({"stage": "gauge", "lambda": float(CONSTRAINED_LAMBDA), "gate": 1.0})
             z = self._ddpm_step(z, eps_np, t, rng)
