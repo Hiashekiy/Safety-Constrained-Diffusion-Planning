@@ -1,0 +1,17 @@
+# 复制成 paths.yaml 后按本机实际情况改；相对路径以本工程根为基准
+data:
+  maze_dir: D:/ProjectDirectory/Gauge_Diffusion_Convex_Polygon/data/data_20230908-113959_10k_maps_100_traj/data_20230908-113959_10k_maps_100_traj
+  resolution_m: 0.1
+  pairing_csv: data/traj_map_pairing.csv
+
+neural_iris:
+  repo: third_party/Neural-IRIS
+  crop_m: 2.0
+  patch_size: 128
+
+dipper:
+  src: third_party/dipper/src
+  checkpoint: third_party/dipper/models/model_logg_epoch_5_batch_71999.pth
+
+sampling:
+  stations_per_trajectory: 90

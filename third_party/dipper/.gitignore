@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.pytest-tmp/
+pytest-cache-files-*
+.scratch/
+demo/
+diagnostics_out/
+models/*.pth
+outputs/

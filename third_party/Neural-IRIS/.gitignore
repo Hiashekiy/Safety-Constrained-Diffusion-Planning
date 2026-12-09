@@ -1,0 +1,59 @@
+# Python / Byte-compiled files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual environments
+.env
+.venv
+env/
+venv/
+ENV/
+
+# Logs and databases
+logs/
+*.log
+
+# Project specific files (Data and Models)
+data/
+models/
+
+# IDE / Editor
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS generated files
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+Thumbs.db
+
+# C++ acceleration artifacts
+cpp/build/
+cpp/build_cpu/
+cpp/build_gpu/
+cpp/onnxruntime-win-*/
+cpp/*.zip
+cpp/sample_mask_*.txt
+
+# Generated benchmark outputs
+experiment/metrics_results/*.npz
+experiment/metrics_results/*.csv
+experiment/metrics_results/*.txt
+!experiment/metrics_results/parameter_metrics_summary_merged.txt
+
+# Inference demo outputs
+inference_results/
+
+# Personal working notes / paper source (keep out of the public repo)
+Neural-IRIS：面向局部轨迹规划的快速无障碍凸区域生成方法.docx
+参考文献整理.md
+引用文献整理.md
+
+# third_party
+third_party/
