@@ -180,19 +180,9 @@ def test_region_provider_receives_the_guide(fake_policy):
     assert np.allclose(seen["guide"][:, -1], goal, atol=0.0)
 
 
-def test_first_gauge_latent_is_the_inverse_mapped_guide(fake_policy):
-    """The step after the switch must denoise Z_89, not a physical latent."""
-    image, start_t, goal_t, start, goal = _inputs()
-    sampler = _sampler(fake_policy)
-    regions = square_regions(2, LENGTH, start, goal, 2.0)
-    A, bias, centre, mask = regions
-    lam = lambda_of(GUIDANCE_STEPS, LAMBDA_MAX)
-    t_switch = STEPS - 1 - GUIDANCE_STEPS
-
-    # Drop the injected noise so the latent of the first Gauge step is exactly
-    # sqrt(alpha) * F^{-1}(X_guide) and can be compared against.
+def _run_and_capture(sampler, image, start_t, goal_t, regions):
+    """Run without injected noise and return the result and every network input."""
     sampler._renoise = lambda x0, t_next, rng: np.sqrt(sampler._alpha(t_next)) * x0
-
     inputs = []
     real_noise = sampler._policy_noise
 
@@ -201,31 +191,31 @@ def test_first_gauge_latent_is_the_inverse_mapped_guide(fake_policy):
         return real_noise(sample, t, obs_cond, regions_arg, code, gate, side)
 
     sampler._policy_noise = recorder
-
     result = sampler.sample(image=image, start=start_t, goal=goal_t, seed=0,
                             region_provider=lambda guide, dev: regions)
+    return result, {t: x for t, x in inputs}
+
+
+def test_guide_enters_the_gauge_phase_as_the_latent(fake_policy):
+    """The guide is renoised and used directly as the latent of the first Gauge step."""
+    image, start_t, goal_t, start, goal = _inputs()
+    sampler = _sampler(fake_policy)
+    regions = square_regions(2, LENGTH, start, goal, 2.0)
+    A, bias, centre, mask = regions
+    t_switch = STEPS - 1 - GUIDANCE_STEPS
+
+    result, inputs = _run_and_capture(sampler, image, start_t, goal_t, regions)
     assert result["valid"].all()
-
-    z0_guide, stats = inverse_map(result["guide"], centre, A, bias, lam, mask, strict=False)
-    assert stats.valid
-    z = np.sqrt(sampler._alpha(t_switch)) * z0_guide
-    z_start, z_goal, _, _ = sampler._endpoint_latents(start, goal, regions, lam)
-    z[:, 0, :] = z_start
-    z[:, -1, :] = z_goal
-    # the sampler clips the latent at the top of every step
+    z = np.sqrt(sampler._alpha(t_switch)) * result["guide"]
     z = np.clip(z, -sampler.clip_latent, sampler.clip_latent)
-    expected = forward_map(z, centre, A, bias, lam, mask)
-
-    first_gauge = [x for t, x in inputs if t == t_switch]
-    assert len(first_gauge) == 1
-    assert np.allclose(first_gauge[0], expected, atol=1e-6)
-    # the unfixed sampler fed F of a physical latent instead
-    physical = forward_map(np.sqrt(sampler._alpha(t_switch)) * result["guide"],
-                           centre, A, bias, lam, mask)
-    assert not np.allclose(first_gauge[0], physical, atol=1e-6)
+    z[:, 0, :] = start
+    z[:, -1, :] = goal
+    lam = lambda_of(GUIDANCE_STEPS, LAMBDA_MAX)
+    assert np.allclose(inputs[t_switch], forward_map(z, centre, A, bias, lam, mask), atol=1e-6)
 
 
-def test_switch_inverse_maps_the_guide_at_the_first_gauge_lambda(fake_policy, monkeypatch):
+def test_the_guide_is_never_inverse_mapped(fake_policy, monkeypatch):
+    """The switch applies no inverse map to the guide."""
     import safety_diffusion.training.inference as inference
 
     image, start_t, goal_t, _, _ = _inputs()
@@ -235,32 +225,14 @@ def test_switch_inverse_maps_the_guide_at_the_first_gauge_lambda(fake_policy, mo
 
     def spy(x, centre, A, bias, lam, mask, *args, **kwargs):
         out = real(x, centre, A, bias, lam, mask, *args, **kwargs)
-        seen.append((np.asarray(x).shape, float(np.asarray(lam).reshape(-1)[0]),
-                     np.asarray(x).copy()))
+        seen.append((np.asarray(x).shape, np.asarray(x).copy()))
         return out
 
     monkeypatch.setattr(inference, "inverse_map", spy)
     result = sampler.sample(image=image, start=start_t, goal=goal_t, seed=0,
                             region_provider=_provider(2.0))
-    lam_switch = lambda_of(GUIDANCE_STEPS, LAMBDA_MAX)
     full = [call for call in seen if call[0][1] == LENGTH]
-    switch = [call for call in full if np.allclose(call[2], result["guide"])]
-    assert len(switch) == 1
-    assert switch[0][1] == pytest.approx(lam_switch)
-    # no other full-length inverse map runs at the switch lambda
-    assert len([call for call in full if call[1] == pytest.approx(lam_switch)]) == 1
-
-
-def test_invalid_guide_is_reported_at_the_switch(fake_policy):
-    image, start_t, goal_t, _, _ = _inputs()
-    sampler = _sampler(fake_policy, on_inverse_failure="mark")
-    result = sampler.sample(image=image, start=start_t, goal=goal_t, seed=0,
-                            region_provider=_provider(1e-6))
-    assert not result["valid"].any()
-    first = result["failures"][0]
-    assert first["t"] == STEPS - GUIDANCE_STEPS
-    assert first["where"] == "guide to gauge latent"
-    assert first["samples"] == [0, 1]
+    assert not [call for call in full if np.allclose(call[1], result["guide"])]
 
 
 def test_baseline_mode_never_inverse_maps(fake_policy, monkeypatch):

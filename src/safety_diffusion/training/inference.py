@@ -257,31 +257,6 @@ class GaugeSampler:
                     regions_t = tuple(torch.as_tensor(r, dtype=torch.float32, device=self.device)
                                       for r in regions_np)
                     entry["stage"] = "guide"
-                    # The Gauge phase runs in Gauge coordinates, so the physical guide
-                    # has to become Z_0 = F^{-1}_{P, lambda}(X_guide) at the lambda of the
-                    # first Gauge step (n = GUIDANCE_STEPS) before the next step's noise
-                    # is added. `build_gauge_step` does exactly this for the GT; without
-                    # it the first Gauge step would treat a physical latent as a Gauge one.
-                    # The endpoints are already exact, so their inverse image is the
-                    # endpoint latent the Gauge steps recompute anyway.
-                    lam_switch = lambda_of(GUIDANCE_STEPS, self.lambda_max)
-                    A, bias, centre, mask = regions_np
-                    z0_guide, stats = inverse_map(x0_hat, centre, A, bias, lam_switch, mask,
-                                                  strict=False)
-                    entry["lambda"] = float(lam_switch)
-                    entry["denominator_min"] = stats.denominator_min
-                    entry["amplification_max"] = stats.amplification_max
-                    entry["invalid_points"] = len(stats.invalid_indices)
-                    if not stats.valid:
-                        for sample_index in self._handle_failure(
-                                log, t, n, lam_switch, stats, "guide to gauge latent"):
-                            failed[sample_index] = True
-                    live = ~failed
-                    z = np.where(live[:, None, None], self._renoise(z0_guide, t - 1, rng),
-                                 z_last_valid)
-                    z_last_valid = z.copy()
-                    log.record(entry)
-                    continue
                 if t == 0:
                     entry["stage"] = "final"
                     log.record(entry)
