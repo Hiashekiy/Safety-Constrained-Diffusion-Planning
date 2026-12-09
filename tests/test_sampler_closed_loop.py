@@ -140,6 +140,29 @@ def test_inverse_failure_only_marks_the_failing_sample(fake_policy):
     assert failure["samples"] == [1]
 
 
+def test_record_steps_returns_every_reverse_step(fake_policy):
+    image, start_t, goal_t, _, _ = _inputs()
+    sampler = _sampler(fake_policy)
+    result = sampler.sample(image=image, start=start_t, goal=goal_t, seed=0,
+                            region_provider=_provider(2.0), record_steps=True)
+    recorded = result["trajectory_steps"]
+    assert len(recorded) == STEPS
+    assert [step["t"] for step in recorded] == list(range(STEPS - 1, -1, -1))
+    assert all(step["x0_hat"].shape == (2, LENGTH, 2) for step in recorded)
+    assert recorded[0]["stage"] == "guidance"
+    assert recorded[0]["lambda"] == float("inf")
+    assert recorded[-1]["stage"] == "gauge"
+    assert np.allclose(recorded[-1]["x0_hat"], result["trajectory"])
+
+
+def test_steps_are_not_recorded_by_default(fake_policy):
+    image, start_t, goal_t, _, _ = _inputs()
+    sampler = _sampler(fake_policy)
+    result = sampler.sample(image=image, start=start_t, goal=goal_t, seed=0,
+                            region_provider=_provider(2.0))
+    assert result["trajectory_steps"] == []
+
+
 def test_region_provider_receives_the_guide(fake_policy):
     image, start_t, goal_t, start, goal = _inputs()
     seen = {}

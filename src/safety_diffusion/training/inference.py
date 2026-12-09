@@ -183,7 +183,8 @@ class GaugeSampler:
                initial_noise: Optional[np.ndarray] = None,
                seed: Optional[int] = None,
                length: int = TRAJECTORY_LENGTH,
-               mode: str = "gauge") -> Dict[str, Any]:
+               mode: str = "gauge",
+               record_steps: bool = False) -> Dict[str, Any]:
         """Return the final trajectory, the guide trajectory, the regions and a log.
 
         `start` and `goal` are the physical endpoints in the unit box and are
@@ -226,6 +227,7 @@ class GaugeSampler:
         regions_np: Optional[Tuple[np.ndarray, ...]] = None
         guide: Optional[np.ndarray] = None
         x0_hat = np.zeros_like(z)
+        trajectory_steps: List[Dict[str, Any]] = []
         failed = np.zeros(batch, dtype=bool)
         z_last_valid = z.copy()
 
@@ -244,6 +246,11 @@ class GaugeSampler:
                 eps_np = eps.cpu().numpy().astype(np.float64)
                 x0_hat = self._clamp_physical(self._x0_from_eps(z, eps_np, t), start_np, goal_np)
                 entry["latent_abs_max"] = float(np.abs(z).max())
+                if record_steps:
+                    trajectory_steps.append({
+                        "t": int(t), "n": int(n), "stage": "guidance",
+                        "lambda": float("inf"), "gate": 0.0, "x0_hat": x0_hat.copy(),
+                    })
                 if mode == "gauge" and t == self.num_timesteps - GUIDANCE_STEPS:
                     guide = x0_hat.copy()
                     regions_np = region_provider(guide, self.device)
@@ -282,6 +289,11 @@ class GaugeSampler:
             z0_hat = self._x0_from_eps(z, eps_np, t)
             x0_hat = self._clamp_physical(forward_map(z0_hat, centre, A, bias, lam, mask),
                                           start_np, goal_np)
+            if record_steps:
+                trajectory_steps.append({
+                    "t": int(t), "n": int(n), "stage": "gauge",
+                    "lambda": float(lam), "gate": float(gate), "x0_hat": x0_hat.copy(),
+                })
 
             if t == 0:
                 entry.update({"stage": "final", "lambda": lam, "gate": gate})
@@ -322,6 +334,7 @@ class GaugeSampler:
             "mode": mode,
             "log": log.summary(),
             "steps": log.steps,
+            "trajectory_steps": trajectory_steps,
         }
 
     # -- conversions -------------------------------------------------------------
