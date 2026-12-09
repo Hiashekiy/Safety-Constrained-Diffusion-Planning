@@ -106,21 +106,39 @@ def _covers(region: Region, point: np.ndarray, tol: float = 1e-9) -> bool:
 
 
 def _is_obstacle_free(region: Region, blocked: np.ndarray, resolution_m: float) -> bool:
-    """True when no sampled point of the polygon falls on a blocked cell.
+    """True when no blocked cell intersects the polygon.
 
-    `blocked` is indexed from the map origin (0, 0), which is the frame the
-    adapter returns its regions in.
+    Every grid cell whose square touches the polygon is tested, not just the
+    vertices, edge midpoints and centre: an obstacle cell can sit strictly inside
+    the polygon and miss all of those sample points. `blocked` is indexed from
+    the map origin (0, 0), which is the frame the adapter returns regions in.
     """
-    vertices = region.vertices
-    mids = 0.5 * (vertices + np.roll(vertices, -1, axis=0))
-    pts = np.vstack([vertices, mids, region.centre[None, :]])
-    height, width = np.asarray(blocked).shape
-    cols = np.floor(pts[:, 0] / resolution_m).astype(int)
-    rows = np.floor(pts[:, 1] / resolution_m).astype(int)
-    inside = (rows >= 0) & (rows < height) & (cols >= 0) & (cols < width)
-    if not inside.all():
+    from shapely.geometry import Polygon, box
+
+    polygon = Polygon(np.asarray(region.vertices, dtype=np.float64))
+    if not polygon.is_valid:
+        polygon = polygon.buffer(0)
+    if polygon.is_empty:
         return False
-    return not bool(np.any(np.asarray(blocked)[rows, cols] > 0))
+
+    blocked = np.asarray(blocked)
+    height, width = blocked.shape
+    min_x, min_y, max_x, max_y = polygon.bounds
+    if min_x < 0.0 or min_y < 0.0 or max_x > width * resolution_m or max_y > height * resolution_m:
+        return False
+    c0 = max(int(np.floor(min_x / resolution_m)), 0)
+    c1 = min(int(np.floor(max_x / resolution_m)), width - 1)
+    r0 = max(int(np.floor(min_y / resolution_m)), 0)
+    r1 = min(int(np.floor(max_y / resolution_m)), height - 1)
+    for row in range(r0, r1 + 1):
+        for col in range(c0, c1 + 1):
+            if blocked[row, col] <= 0:
+                continue
+            cell = box(col * resolution_m, row * resolution_m,
+                       (col + 1) * resolution_m, (row + 1) * resolution_m)
+            if polygon.intersects(cell):
+                return False
+    return True
 
 
 def build_region_sequence(regions: Sequence[Any], length: int = REGION_LENGTH,

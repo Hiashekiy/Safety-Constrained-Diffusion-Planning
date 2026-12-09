@@ -71,8 +71,18 @@ class GaugeDiPPERPolicy(nn.Module):
             self._handles.append(module.register_forward_hook(self._make_hook(name)))
 
     @classmethod
-    def from_checkpoint(cls, checkpoint: str | Path, device: str = "cpu", **kwargs) -> "GaugeDiPPERPolicy":
-        return cls(load_base_policy(checkpoint, device=device), **kwargs)
+    def from_checkpoint(cls, checkpoint: str | Path, device: str = "cpu",
+                        side_checkpoint: Optional[str | Path] = None, **kwargs) -> "GaugeDiPPERPolicy":
+        """Build the policy from the original DiPPeR weights.
+
+        `side_checkpoint` optionally restores a trained Gauge side branch; the
+        `lambda_max` stored with it is returned by `load_side_branch` and must be
+        reused at inference.
+        """
+        policy = cls(load_base_policy(checkpoint, device=device), **kwargs)
+        if side_checkpoint is not None:
+            policy.load_side_branch(side_checkpoint)
+        return policy
 
     def _make_hook(self, name: str):
         def hook(module, inputs, output):
@@ -167,6 +177,61 @@ class GaugeDiPPERPolicy(nn.Module):
         """Parameters the Gauge training entry is allowed to update: the side branch."""
         for module in (self.polygon_encoder, self.gauge_encoder, self.fusion, self.film):
             yield from module.parameters()
+
+    def save_side_branch(self, path: str | Path, lambda_max: Optional[float] = None) -> Path:
+        """Save only the Gauge side branch, together with the lambda_max it was trained with."""
+        payload = {
+            "state_dict": {name: tensor.detach().cpu()
+                           for name, tensor in self.state_dict().items()
+                           if not name.startswith("base.")},
+            "lambda_max": None if lambda_max is None else float(lambda_max),
+        }
+        torch.save(payload, str(path))
+        return Path(path)
+
+    def load_side_branch(self, checkpoint: str | Path, strict: bool = True) -> Optional[float]:
+        """Restore a trained Gauge side branch and return its lambda_max.
+
+        The checkpoint must contain exactly the side-branch parameters: no
+        `base.*` entry is accepted, and a missing or unexpected parameter raises
+        unless `strict=False`. The original DiPPeR weights are verified to be
+        unchanged after loading.
+        """
+        try:
+            payload = torch.load(str(checkpoint), map_location="cpu", weights_only=True)
+        except TypeError:  # pragma: no cover - older torch
+            payload = torch.load(str(checkpoint), map_location="cpu")
+        state = payload.get("state_dict", payload) if isinstance(payload, dict) else payload
+        if not isinstance(state, dict):
+            raise ValueError(f"{checkpoint} does not contain a state dict")
+        if any(name.startswith("base.") for name in state):
+            raise ValueError(f"{checkpoint} contains base.* parameters; it is not a side-branch file")
+
+        expected = {name for name in self.state_dict() if not name.startswith("base.")}
+        missing = sorted(expected - set(state))
+        unexpected = sorted(set(state) - expected)
+        if strict and (missing or unexpected):
+            raise ValueError(
+                f"side-branch checkpoint mismatch: missing {missing}, unexpected {unexpected}"
+            )
+
+        base_before = {name: tensor.detach().clone()
+                       for name, tensor in self.base.state_dict().items()}
+        own = self.state_dict()
+        with torch.no_grad():
+            for name, tensor in state.items():
+                if name not in own:
+                    continue
+                if own[name].shape != tensor.shape:
+                    raise ValueError(
+                        f"{name}: checkpoint has shape {tuple(tensor.shape)}, "
+                        f"policy expects {tuple(own[name].shape)}"
+                    )
+                own[name].copy_(tensor)
+        for name, tensor in self.base.state_dict().items():
+            if not torch.equal(tensor, base_before[name]):
+                raise RuntimeError(f"loading the side branch changed base parameter {name}")
+        return payload.get("lambda_max") if isinstance(payload, dict) else None
 
     def parameter_counts(self) -> Dict[str, int]:
         total = sum(p.numel() for p in self.parameters())

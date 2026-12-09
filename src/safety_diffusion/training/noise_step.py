@@ -37,6 +37,12 @@ def build_gauge_step(gt: np.ndarray, A: np.ndarray, bias: np.ndarray, centre: np
                      strict: bool = True) -> GaugeStep:
     """Inverse-map the GT, add noise in the latent, forward-map the network input."""
     rng = rng or np.random.default_rng()
+    alphas_cumprod = np.asarray(alphas_cumprod, dtype=np.float64)
+    if len(alphas_cumprod) != NUM_TIMESTEPS:
+        raise ValueError(
+            f"the Gauge schedule is only defined for {NUM_TIMESTEPS} diffusion steps, "
+            f"got {len(alphas_cumprod)} alphas"
+        )
     gt = np.asarray(gt, dtype=np.float64)
     timestep = np.atleast_1d(np.asarray(timestep, dtype=np.int64))
     batch = gt.shape[0]

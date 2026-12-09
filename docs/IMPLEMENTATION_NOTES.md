@@ -66,23 +66,32 @@ $F^{-1}$ 只在 $g<\lambda$ 上有定义，$g\to\lambda^-$ 时放大系数 $\lam
 
 引导轨迹是网络在 $t=90$ 的一次预测，不保证无碰撞，也不保证相邻站点区域相交。无效区域一律显式拒绝，不再回退到裁剪矩形这类未做障碍分离的“假安全区域”：
 
-- 站点落在墙格时，`snap_stations_to_free` 把它们移到最近的自由格中心（最多 $3$ 格）；半径内找不到自由格的站点会被报告，调用方必须拒绝该样本；
+- 站点落在墙格时，`snap_stations_to_free` 把它们移到最近的自由格中心（最多 $3$ 格），输入输出都保持 $[0,10]$ 地图坐标系（修复前误减 $5\ \mathrm{m}$，会让被吸附的站点在错误位置取局部地图）；半径内找不到自由格的站点会被报告，调用方必须拒绝该样本；
+- 障碍检查覆盖所有与多边形相交的栅格，而不只是顶点、边中点与中心；
 - Neural-IRIS 输出无效（无半空间、非有限、不是有界多边形、面积非正）或种子站点不在生成区域内时，`NeuralIRISAdapter.infer` 抛出带 station 索引的 `NeuralIRISError`；
 - `on_invalid="copy_previous"` 复制的区域必须通过验证（覆盖被替换站点的站点、不触碰障碍格）；无法验证（例如复制的是交集区域，或没传站点与地图）时 `seq.valid=False`，样本作废；
 - 训练数据构建使用默认的 `on_invalid="raise"`，无效样本整条剔除。
 
-实测 maze_0 traj_0（未训练分支的引导轨迹）：$6/90$ 个站点落墙并被吸附；吸附后第 $4$ 个站点的区域不覆盖站点，样本被拒绝。maze_4813 traj_0 同样在第 $54$ 个站点被拒绝。
+实测 maze_0 traj_0（未训练分支的引导轨迹）：$6/90$ 个站点落墙并被吸附，吸附后 90 个 Neural-IRIS 区域全部有效且覆盖各自站点；样本最终因 $4$ 个相邻区域交集为空、其复制区域无法验证覆盖性而被拒绝。maze_4813 traj_0 仍在第 $54$ 个站点被拒绝（该站点未被吸附，属于 Neural-IRIS 输出不覆盖种子点）。
 
 ### 3.3 未训练时的端到端采样
 
-修复后 `scripts/demo_gauge_pipeline.py`（maze_0 traj_0，seed 0）在区域生成阶段即被拒绝并以退出码 $1$ 结束：
+修复后 `scripts/demo_gauge_pipeline.py`（maze_0 traj_0，seed 0）在区域阶段被拒绝并以退出码 $1$ 结束：
 
 ```text
 sample rejected: the guide trajectory produced no usable safe regions
-  NeuralIRISError: station 55: seed station [3.3, 2.6] m is outside the generated safe region
+  RegionValidityError: guide regions contain unverified copies: [...]
 ```
 
-也就是说，未训练分支在 $t=90$ 给出的引导轨迹会产出不覆盖种子站点的区域；按当前策略这类样本必须拒绝，不能用未验证的区域继续采样。修复前该样本会被静默接受并继续采样（引导轨迹自身碰墙 $11$ 个点、端点漂移、路径长度约为引导的 $9$ 倍），说明偏差来自未训练的网络本身。训练分支权重后需要重新统计该演示。
+修复站点吸附的坐标系后，原先“第 55 个站点的区域不覆盖种子点”已消失（该站点此前被错误地放到 $(3.3,2.6)$，实际应为 $(8.3,7.6)$）。当前拒绝原因是未训练引导轨迹的 $4$ 对相邻区域交集为空，其复制区域无法验证覆盖性。修复前这类样本会被静默接受并继续采样（引导轨迹自身碰墙 $11$ 个点、端点漂移、路径长度约为引导的 $9$ 倍），说明偏差来自未训练的网络本身。训练分支权重后需要重新统计该演示。
+
+## 3.4 训练工程闭环
+
+- `collate_samples` 把每个样本的半空间轴补齐到 Batch 最大值（`A=0`、`bias=0`、`mask=False`），因此不同地图、不同区域的边数可以同批；补齐行对 $g$ 与 Polygon Encoder 没有影响。
+- `train()` 按 `batch_size` 取小批量，不再一次性送入全部样本；只支持 $100$ 步扩散配置（`TrainConfig.num_timesteps` 与 `alphas_cumprod` 长度都会被校验），因为 Gauge 调度的 10/80/10 阶段是固定的。
+- 训练结束用 `policy.save_side_branch(path, lambda_max)` 保存分支权重与训练时的 `lambda_max`；`policy.load_side_branch(path)`（或 `from_checkpoint(..., side_checkpoint=...)`）严格校验缺失/多余参数、拒绝任何 `base.*` 条目，并验证原始权重未被改动。推理必须复用训练时的 `lambda_max`，演示脚本的 `--side-checkpoint` 会自动这样做。
+- 配对状态为 `unresolved` 或 `map_used` 上仍有撞墙点的样本，在 `build_gauge_sample` 中抛 `InvalidMapPairError`，不会进入训练集；`wall_hits` 现在把地图外的点直接计为碰撞，不再裁剪到边界。
+- 逆映射把非有限输入（NaN）纳入无效判定，`broadcast_lambda` 要求 $\lambda>0$ 或 $+\infty$。
 
 ## 4. 复现命令
 

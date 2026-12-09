@@ -24,10 +24,13 @@ def snap_stations_to_free(stations_m: np.ndarray, blocked: np.ndarray, resolutio
     """Move stations that sit on a wall cell to the nearest free cell centre.
 
     The guide trajectory is a coarse estimate and is not guaranteed collision
-    free, but a region can only be built around a free centre. Returns the
-    repaired stations, how many had to move, and the indices that could not be
-    repaired within `max_cells`. An unrepairable station is never left on the
-    obstacle: the caller has to reject the sample.
+    free, but a region can only be built around a free centre. Stations come in
+    and go out in the [0, 10] m map frame (`x = col * resolution`,
+    `y = row * resolution`), the same frame `NeuralIRISAdapter.infer` uses; a
+    moved station is the centre of the nearest free cell. Returns the repaired
+    stations, how many had to move, and the indices that could not be repaired
+    within `max_cells`. An unrepairable station is never left on the obstacle:
+    the caller has to reject the sample.
     """
     blocked = np.asarray(blocked)
     height, width = blocked.shape
@@ -52,7 +55,9 @@ def snap_stations_to_free(stations_m: np.ndarray, blocked: np.ndarray, resolutio
             unrepaired.append(i)
             continue
         _, r, c = best
-        out[i] = (c * resolution_m - 0.5 * MAP_SIZE_M, r * resolution_m - 0.5 * MAP_SIZE_M)
+        # Stay in the caller's [0, 10] map frame and use the free cell centre, not its
+        # lower-left corner: adapter.infer() indexes the map from (0, 0).
+        out[i] = ((c + 0.5) * resolution_m, (r + 0.5) * resolution_m)
         moved += 1
     return out, moved, unrepaired
 

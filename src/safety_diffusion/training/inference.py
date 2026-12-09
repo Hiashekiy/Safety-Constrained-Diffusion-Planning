@@ -85,6 +85,11 @@ class GaugeSampler:
                  on_inverse_failure: str = "raise"):
         if on_inverse_failure not in ("raise", "mark"):
             raise ValueError(f"unknown on_inverse_failure policy: {on_inverse_failure!r}")
+        if int(num_timesteps) != NUM_TIMESTEPS:
+            raise ValueError(
+                f"the Gauge schedule and its 10/80/10 phases are only defined for "
+                f"{NUM_TIMESTEPS} diffusion steps, got {num_timesteps}"
+            )
         self.policy = policy
         self.lambda_max = float(lambda_max)
         self.device = device
@@ -96,6 +101,10 @@ class GaugeSampler:
 
             alphas_cumprod = diffusion_schedule(self.num_timesteps)["alphas_cumprod"]
         self.alphas_cumprod = np.asarray(alphas_cumprod, dtype=np.float64)
+        if len(self.alphas_cumprod) != self.num_timesteps:
+            raise ValueError(
+                f"alphas_cumprod has {len(self.alphas_cumprod)} entries, expected {self.num_timesteps}"
+            )
 
     # -- helpers -----------------------------------------------------------------
     def _alpha(self, t: int) -> float:

@@ -125,6 +125,8 @@ def main() -> int:
     parser.add_argument("--stations", type=int, default=90)
     parser.add_argument("--lambda-scale", type=float, default=1.0,
                         help="multiply the calibrated lambda_max (diagnostic)") 
+    parser.add_argument("--side-checkpoint", type=Path, default=None,
+                        help="trained Gauge side branch (gauge_side_branch.pt); its lambda_max is reused")
     parser.add_argument("--out", type=Path, default=ROOT / "outputs" / "gauge_demo")
     args = parser.parse_args()
 
@@ -136,6 +138,10 @@ def main() -> int:
     adapter = NeuralIRISAdapter(crop_m=2.0, patch_size=128, device=device)
     policy = GaugeDiPPERPolicy.from_checkpoint(CHECKPOINT, device=device)
     policy.eval()
+    trained_lambda = None
+    if args.side_checkpoint is not None:
+        trained_lambda = policy.load_side_branch(args.side_checkpoint)
+        print("loaded side branch %s (lambda_max %s)" % (args.side_checkpoint, trained_lambda))
 
     # calibrate lambda_max on the GT regions of this sample
     seq_gt, _ = regions_from_guide(traj_m, blocked, adapter, stations=args.stations)
@@ -146,6 +152,11 @@ def main() -> int:
     g_gt = gauge_values(gt_resampled, centre_gt, A_gt, bias_gt, mask_gt)
     lambda_max = calibrate_lambda_max(g_gt) * args.lambda_scale
     print("lambda_max %.3f, gt gauge max %.4f" % (lambda_max, float(g_gt.max())))
+    if trained_lambda is not None:
+        # Inference has to use the lambda_max the branch was trained with.
+        print("using the lambda_max stored with the side branch: %.3f (calibrated %.3f)"
+              % (float(trained_lambda), lambda_max))
+        lambda_max = float(trained_lambda)
 
     # The network sees the raw 0..100 occupancy cost of the paired map, exactly as
     # the training data build does; the binary grid stays for collision checks.

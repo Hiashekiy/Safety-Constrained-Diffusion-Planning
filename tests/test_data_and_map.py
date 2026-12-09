@@ -5,7 +5,10 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from safety_diffusion.data import DEFAULT_DATA_DIR, MazeDataset
+import csv
+from pathlib import Path
+
+from safety_diffusion.data import DEFAULT_DATA_DIR, InvalidMapPairError, MazeDataset
 from safety_diffusion.data.traj_map import BLOCKED_COST, wall_hits
 from safety_diffusion.sampling import NeuralIRISAdapter
 
@@ -85,6 +88,30 @@ def test_gt_guide_is_the_default(dataset, adapter):
     assert np.allclose(sample.goal, sample.gt_trajectory[-1])
     assert np.allclose(sample.start, (traj_m[0] + 5.0) / 5.0 - 1.0)
     assert np.allclose(sample.goal, (traj_m[-1] + 5.0) / 5.0 - 1.0)
+
+
+def _first_unresolved_pair():
+    pairing = Path(__file__).resolve().parents[1] / "data" / "traj_map_pairing.csv"
+    with pairing.open(encoding="utf-8") as handle:
+        for row in csv.DictReader(handle):
+            if row["status"] == "unresolved":
+                return int(row["map_in_name"]), int(row["traj_index"])
+    raise AssertionError("the pairing table has no unresolved row")
+
+
+def test_unresolved_pairing_is_rejected():
+    from safety_diffusion.data.gauge_dataset import build_gauge_sample
+
+    mid, k = _first_unresolved_pair()
+    with pytest.raises(InvalidMapPairError):
+        build_gauge_sample(mid, k)
+
+
+def test_out_of_map_points_count_as_hits():
+    blocked = np.zeros((100, 100), dtype=np.uint8)
+    pts = np.array([[0.0, 0.0], [6.0, 0.0], [-6.0, 0.0]])
+    assert wall_hits(blocked, pts) == 2
+    assert wall_hits(blocked, np.array([[0.0, 0.0]])) == 0
 
 
 def test_explicit_guide_is_used_and_endpoints_stay_gt(dataset, adapter):

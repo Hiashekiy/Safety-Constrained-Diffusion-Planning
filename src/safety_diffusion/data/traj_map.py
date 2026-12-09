@@ -33,12 +33,25 @@ def _dipper_preprocess():
     return MapSpec, load_cost_map, load_map
 
 
+class InvalidMapPairError(ValueError):
+    """Raised when no map matches a trajectory without wall hits."""
+
+
 def wall_hits(blocked: np.ndarray, pts: np.ndarray) -> int:
-    """Count trajectory points whose containing cell is blocked."""
+    """Count trajectory points that are not collision free.
+
+    A point inside a blocked cell counts, and so does a point outside the map:
+    clipping it onto the border would make an out-of-map point look free.
+    """
     h, w = blocked.shape
-    ci = np.floor((pts[:, 0] + 5.0) / RES).astype(int).clip(0, w - 1)
-    ri = np.floor((pts[:, 1] + 5.0) / RES).astype(int).clip(0, h - 1)
-    return int((blocked[ri, ci] > 0).sum())
+    pts = np.asarray(pts, dtype=np.float64)
+    ci = np.floor((pts[:, 0] + 5.0) / RES).astype(int)
+    ri = np.floor((pts[:, 1] + 5.0) / RES).astype(int)
+    inside = (ci >= 0) & (ci < w) & (ri >= 0) & (ri < h)
+    hits = int((~inside).sum())
+    if inside.any():
+        hits += int((blocked[ri[inside], ci[inside]] > 0).sum())
+    return hits
 
 
 class MapResolver:

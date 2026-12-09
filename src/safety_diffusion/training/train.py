@@ -6,12 +6,19 @@
 The only loss is the latent noise MSE. The original DiPPeR network is frozen
 explicitly here, and the optimiser only ever receives the Gauge side branch
 (polygon encoder, Gauge scale encoder, fusion and Polygon-FiLM heads).
+
+Samples do not share a halfspace count: Neural-IRIS returns one separating
+halfspace per obstacle boundary pixel, so `M` differs between maps and between
+regions. `collate_samples` therefore pads every sample to the batch maximum with
+`A = 0`, `bias = 0`, `mask = False`, which the Polygon Encoder and the Gauge
+maps already ignore, and `train` iterates mini-batches instead of feeding the
+whole dataset at once.
 """
 
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
@@ -19,6 +26,7 @@ import numpy as np
 import torch
 
 from ..data.gauge_dataset import GaugePolygonSample, build_gauge_sample
+from ..data.traj_map import InvalidMapPairError
 from ..gauge.mapping import gauge_values
 from ..gauge.schedule import NUM_TIMESTEPS, calibrate_lambda_max, diffusion_schedule
 from ..geometry.regions import RegionValidityError
@@ -33,8 +41,9 @@ class TrainConfig:
 
     checkpoint: str | Path
     output_dir: str | Path
-    pairs: Sequence[tuple[int, int]]
+    pairs: Sequence[tuple[int, int]] = ()
     steps: int = 1
+    batch_size: int = 1
     learning_rate: float = 1e-4
     num_timesteps: int = NUM_TIMESTEPS
     device: str = "cpu"
@@ -44,18 +53,34 @@ class TrainConfig:
 
 
 def collate_samples(samples: Sequence[GaugePolygonSample]) -> Dict[str, np.ndarray]:
-    """Stack cached samples into the batched arrays the training step expects."""
+    """Stack samples into batched arrays, padding the halfspace axis to the batch max."""
+    samples = list(samples)
     if not samples:
         raise ValueError("no samples to collate")
+    length = int(samples[0].A.shape[0])
+    m_batch = max(int(s.A.shape[1]) for s in samples)
+    size = len(samples)
+
+    A = np.zeros((size, length, m_batch, 2), dtype=np.float64)
+    bias = np.zeros((size, length, m_batch), dtype=np.float64)
+    mask = np.zeros((size, length, m_batch), dtype=bool)
+    for i, sample in enumerate(samples):
+        if int(sample.A.shape[0]) != length:
+            raise ValueError(f"sample {i} has {sample.A.shape[0]} regions, expected {length}")
+        m = int(sample.A.shape[1])
+        A[i, :, :m] = sample.A
+        bias[i, :, :m] = sample.bias
+        mask[i, :, :m] = sample.mask
+
     return {
         "occupancy": np.stack([s.occupancy for s in samples]),
         "start": np.stack([s.start for s in samples]),
         "goal": np.stack([s.goal for s in samples]),
         "gt": np.stack([s.gt_trajectory for s in samples]),
-        "A": np.stack([s.A for s in samples]),
-        "bias": np.stack([s.bias for s in samples]),
+        "A": A,
+        "bias": bias,
         "centre": np.stack([s.centre for s in samples]),
-        "mask": np.stack([s.mask for s in samples]),
+        "mask": mask,
     }
 
 
@@ -101,13 +126,14 @@ def train_step(policy: GaugeDiPPERPolicy, optimizer: torch.optim.Optimizer,
 
 def build_training_samples(pairs: Sequence[tuple[int, int]], dataset=None, adapter=None,
                            device: str = "cpu") -> tuple[List[GaugePolygonSample], List[Dict[str, Any]]]:
-    """Build samples, rejecting every one whose regions or GT coverage are invalid."""
+    """Build samples, rejecting every one whose pairing, regions or GT coverage are invalid."""
     samples: List[GaugePolygonSample] = []
     rejected: List[Dict[str, Any]] = []
     for mid, k in pairs:
         try:
             sample = build_gauge_sample(mid, k, dataset=dataset, adapter=adapter, device=device)
-        except (NeuralIRISError, RegionValidityError, FloatingPointError, ValueError) as exc:
+        except (InvalidMapPairError, NeuralIRISError, RegionValidityError,
+                FloatingPointError, ValueError) as exc:
             rejected.append({"mid": int(mid), "traj": int(k), "reason": repr(exc)})
             continue
         if not sample.sample_valid:
@@ -118,48 +144,69 @@ def build_training_samples(pairs: Sequence[tuple[int, int]], dataset=None, adapt
     return samples, rejected
 
 
-def train(config: TrainConfig, dataset=None, adapter=None) -> Dict[str, Any]:
-    """Run the minimal training loop and save the side-branch weights."""
+def train(config: TrainConfig, dataset=None, adapter=None,
+          samples: Optional[Sequence[GaugePolygonSample]] = None) -> Dict[str, Any]:
+    """Run the minimal training loop over mini-batches and save the side branch."""
     rng = np.random.default_rng(config.seed)
     torch.manual_seed(config.seed)
     device = config.device
+    if int(config.num_timesteps) != NUM_TIMESTEPS:
+        raise ValueError(
+            f"the Gauge schedule and build_gauge_step are only defined for "
+            f"{NUM_TIMESTEPS} diffusion steps, got {config.num_timesteps}"
+        )
+    if int(config.batch_size) < 1:
+        raise ValueError("batch_size must be at least 1")
 
-    samples, rejected = build_training_samples(config.pairs, dataset=dataset,
-                                               adapter=adapter, device=device)
+    rejected: List[Dict[str, Any]] = []
+    if samples is None:
+        samples, rejected = build_training_samples(config.pairs, dataset=dataset,
+                                                   adapter=adapter, device=device)
+    else:
+        samples = list(samples)
+        invalid = [s for s in samples if not s.sample_valid]
+        if invalid:
+            raise ValueError(f"{len(invalid)} supplied samples have GT points outside their regions")
     if not samples:
         raise RuntimeError(f"no valid training sample; rejected {len(rejected)}: {rejected[:3]}")
 
-    batch = collate_samples(samples)
     lambda_max = config.lambda_max
     if lambda_max is None:
-        g = gauge_values(batch["gt"], batch["centre"], batch["A"], batch["bias"], batch["mask"])
-        lambda_max = calibrate_lambda_max(g) * config.lambda_scale
+        values = [gauge_values(s.gt_trajectory, s.centre, s.A, s.bias, s.mask) for s in samples]
+        lambda_max = calibrate_lambda_max(np.concatenate(values)) * config.lambda_scale
 
     policy = GaugeDiPPERPolicy.from_checkpoint(config.checkpoint, device=device)
     policy.freeze_base()
     policy.train()
     optimizer = torch.optim.Adam(list(policy.trainable_parameters()), lr=config.learning_rate)
-    alphas_cumprod = diffusion_schedule(config.num_timesteps)["alphas_cumprod"]
+    alphas_cumprod = diffusion_schedule(NUM_TIMESTEPS)["alphas_cumprod"]
 
+    order = np.arange(len(samples))
     history: List[Dict[str, Any]] = []
     for step_index in range(int(config.steps)):
+        if int(config.batch_size) >= len(samples):
+            chosen = order
+        else:
+            chosen = rng.choice(order, size=int(config.batch_size), replace=False)
+        batch = collate_samples([samples[int(i)] for i in chosen])
         stats = train_step(policy, optimizer, batch, float(lambda_max), alphas_cumprod, rng,
                            device=device)
         stats["step"] = step_index
+        stats["batch"] = [int(i) for i in chosen]
         history.append(stats)
 
     output_dir = Path(config.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
-    side_state = {name: tensor.detach().cpu()
-                  for name, tensor in policy.state_dict().items()
-                  if not name.startswith("base.")}
-    torch.save(side_state, output_dir / "gauge_side_branch.pt")
+    side_path = output_dir / "gauge_side_branch.pt"
+    policy.save_side_branch(side_path, lambda_max=float(lambda_max))
     summary = {
         "lambda_max": float(lambda_max),
         "samples": len(samples),
+        "batch_size": int(config.batch_size),
         "rejected": rejected,
         "steps": history,
         "frozen_base": True,
+        "side_branch": str(side_path),
         "parameter_counts": policy.parameter_counts(),
     }
     (output_dir / "train_summary.json").write_text(

@@ -117,4 +117,7 @@ eps = policy(sample=x_t, timestep=t, obs_cond=obs,
 - `mode="gauge"`（默认）必须提供 `region_provider(guide_unit, device)`，返回 `(A,bias,centre,mask)`，在 $t=90$ 调用一次；`mode="baseline"` 是纯 DiPPeR 环路，不接受 `region_provider`，也不启用 Gauge 映射与 Polygon-FiLM。
 - 每一步检查逆映射 `stats.valid`：`on_inverse_failure="raise"`（默认）抛 `InverseMapFailure`（含 $t$、$\lambda$、无效点索引），`"mark"` 只标记失败样本并把其轨迹置为 NaN，未转换坐标不会进入下一阶段。
 - `regions_from_guide(..., on_invalid="copy_previous")` 的返回值必须检查 `seq.valid`；覆盖性或地图安全性无法验证的复制区域会使其为 `False`。
-- 训练步 `build_gauge_step(gt, A, bias, centre, mask, timestep, lambda_max, alphas_cumprod, rng)` 返回 `GaugeStep`，含网络输入、监督噪声与诊断。
+- 训练步 `build_gauge_step(gt, A, bias, centre, mask, timestep, lambda_max, alphas_cumprod, rng)` 返回 `GaugeStep`，含网络输入、监督噪声与诊断；只接受 $100$ 步的 `alphas_cumprod`。
+- `collate_samples` 把半空间轴补齐到 Batch 最大值（`A=0`、`bias=0`、`mask=False`），`train()` 按 `batch_size` 取小批量。
+- 分支权重用 `policy.save_side_branch(path, lambda_max)` 保存、`policy.load_side_branch(path)` 加载（校验缺失/多余参数、拒绝 `base.*`、验证原始权重未变），返回的 `lambda_max` 必须在推理时复用；演示脚本用 `--side-checkpoint` 加载。
+- 配对状态为 `unresolved` 或 `map_used` 仍有撞墙点的样本会被 `InvalidMapPairError` 拒绝。

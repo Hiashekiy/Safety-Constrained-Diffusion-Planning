@@ -19,6 +19,7 @@ from typing import Any, Dict, List, Optional
 import numpy as np
 
 from ..gauge.mapping import gauge_values
+from .traj_map import InvalidMapPairError
 from ..geometry.halfspaces import to_unit_box
 from ..geometry.regions import REGION_LENGTH, RegionSequence, build_region_sequence
 from ..sampling.stations import fixed_count_stations
@@ -69,6 +70,11 @@ def build_gauge_sample(mid: int, traj_index: int, dataset=None, adapter=None,
     dataset = dataset or MazeDataset()
     adapter = adapter or NeuralIRISAdapter(crop_m=crop_m, patch_size=patch_size, device=device)
     blocked, traj_m, pair = dataset.sample(mid, traj_index)
+    if pair[3] == "unresolved" or int(pair[2]) > 0:
+        raise InvalidMapPairError(
+            f"maze_{mid} traj_{traj_index}: pairing status {pair[3]!r} still has "
+            f"{int(pair[2])} wall hits on map {int(pair[0])}"
+        )
     map_used = int(pair[0])
     condition = dataset.condition_image(map_used)
 
@@ -91,6 +97,7 @@ def build_gauge_sample(mid: int, traj_index: int, dataset=None, adapter=None,
         "map_used": map_used,
         "pairing_status": pair[3],
         "wall_hits_own": int(pair[1]),
+        "wall_hits_used": int(pair[2]),
         "gt_gauge_max": float(g.max()),
         "gt_invalid_regions": int((~valid_mask).sum()),
         "stations": int(stations),

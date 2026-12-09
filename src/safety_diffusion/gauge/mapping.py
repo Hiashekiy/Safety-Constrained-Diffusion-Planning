@@ -64,8 +64,10 @@ def broadcast_lambda(lam, shape: Tuple[int, ...], batched: bool) -> np.ndarray:
     instead of being silently reinterpreted.
     """
     lam = np.asarray(lam, dtype=np.float64)
-    if not np.all(np.isfinite(lam) | np.isinf(lam)):
-        raise ValueError("lambda must be finite or +inf, got NaN")
+    if not np.all((lam > 0.0) | np.isposinf(lam)):
+        raise ValueError(
+            f"lambda must be positive or +inf, got {np.asarray(lam, dtype=np.float64).tolist()}"
+        )
     if lam.ndim == 0:
         return np.full(shape, float(lam), dtype=np.float64)
 
@@ -185,7 +187,11 @@ def _inverse_batched(x, centre, A, bias, lam, mask, strict: bool,
     denominator = np.where(infinite, 1.0, lam_safe - g)
     with np.errstate(divide="ignore", invalid="ignore"):
         amplification = np.where(infinite, 1.0, lam_safe / denominator)
-    bad = (~infinite) & ((denominator <= 0.0) | (amplification > max_amplification))
+    # NaN makes every comparison False, so a non-finite input would otherwise be
+    # reported as a valid mapping while the output still carries NaN.
+    finite = (np.isfinite(x).all(axis=-1) & np.isfinite(g)
+              & np.isfinite(denominator) & np.isfinite(amplification))
+    bad = ~finite | ((~infinite) & ((denominator <= 0.0) | (amplification > max_amplification)))
 
     finite_denominator = denominator[~infinite]
     stats = GaugeStats(

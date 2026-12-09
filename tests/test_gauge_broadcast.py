@@ -117,6 +117,37 @@ def test_unsupported_shapes_raise():
         inverse_map(z, centre, A, bias, np.zeros((B, N, 1)), mask)
 
 
+def test_nan_input_is_reported_as_an_invalid_inverse_mapping():
+    (A, bias, centre, mask), _, _ = _regions()
+    z = _interior_points(centre, 0.4, seed=9)
+    z[0, 5, 0] = np.nan
+    out, stats = inverse_map(z, centre, A, bias, 5.0, mask, strict=False)
+    assert stats.valid is False
+    assert [0, 5] in stats.invalid_indices
+    assert np.isnan(out[0, 5, 0])
+    with pytest.raises(FloatingPointError):
+        inverse_map(z, centre, A, bias, 5.0, mask, strict=True)
+
+
+def test_nan_input_is_reported_even_when_lambda_is_infinite():
+    (A, bias, centre, mask), _, _ = _regions()
+    z = _interior_points(centre, 0.4, seed=10)
+    z[1, 7, 1] = np.nan
+    _, stats = inverse_map(z, centre, A, bias, np.inf, mask, strict=False)
+    assert stats.valid is False
+    assert [1, 7] in stats.invalid_indices
+
+
+@pytest.mark.parametrize("lam", [0.0, -1.0, np.nan, -np.inf])
+def test_non_positive_lambda_is_rejected(lam):
+    (A, bias, centre, mask), _, _ = _regions()
+    z = _interior_points(centre, 0.4, seed=11)
+    with pytest.raises(ValueError, match="positive"):
+        forward_map(z, centre, A, bias, lam, mask)
+    with pytest.raises(ValueError, match="positive"):
+        inverse_map(z, centre, A, bias, lam, mask)
+
+
 def test_broadcast_helper_rejects_wrong_rank():
     with pytest.raises(ValueError):
         broadcast_lambda(np.zeros((B, N, 1)), (B, N), batched=True)

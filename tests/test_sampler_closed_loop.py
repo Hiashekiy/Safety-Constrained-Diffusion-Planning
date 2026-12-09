@@ -12,7 +12,7 @@ from safety_diffusion.training import GaugeSampler, InverseMapFailure
 from conftest import square_regions
 
 LENGTH = 180
-STEPS = 20
+STEPS = 100
 LAMBDA_MAX = 8.0
 
 
@@ -35,6 +35,11 @@ def _provider(half_width):
     def provider(guide: np.ndarray, device: str):
         return square_regions(guide.shape[0], guide.shape[1], guide[:, 0], guide[:, -1], half_width)
     return provider
+
+
+def test_sampler_rejects_a_non_100_step_schedule(fake_policy):
+    with pytest.raises(ValueError, match="100 diffusion steps"):
+        GaugeSampler(fake_policy, lambda_max=LAMBDA_MAX, num_timesteps=20, device="cpu")
 
 
 def test_gauge_mode_requires_a_region_provider(fake_policy):

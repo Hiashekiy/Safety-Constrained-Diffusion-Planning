@@ -7,7 +7,11 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from safety_diffusion.geometry.regions import RegionValidityError, build_region_sequence
+from safety_diffusion.geometry.regions import (
+    RegionValidityError,
+    _is_obstacle_free,
+    build_region_sequence,
+)
 from safety_diffusion.sampling.neural_iris_adapter import NeuralIRISAdapter, NeuralIRISError
 from safety_diffusion.sampling.regions import snap_stations_to_free
 
@@ -131,3 +135,36 @@ def test_unrepairable_station_is_reported():
     _, moved, unrepaired = snap_stations_to_free(stations, blocked, resolution_m=0.1)
     assert unrepaired == [0, 1]
     assert moved == 0
+
+
+def test_successful_snap_stays_in_the_map_frame_and_lands_on_a_free_cell_centre():
+    blocked = np.zeros((100, 100), dtype=np.uint8)
+    blocked[40:45, 60:65] = 1
+    stations = np.array([[6.2, 4.2], [2.0, 3.0]])       # first one sits on a wall cell
+    snapped, moved, unrepaired = snap_stations_to_free(stations, blocked, resolution_m=0.1)
+
+    assert moved == 1
+    assert unrepaired == []
+    # untouched stations keep their exact position
+    assert np.allclose(snapped[1], stations[1])
+    # the moved station is the centre of a free cell in the [0, 10] map frame
+    col = int(np.floor(snapped[0, 0] / 0.1))
+    row = int(np.floor(snapped[0, 1] / 0.1))
+    assert blocked[row, col] == 0
+    assert np.allclose(snapped[0], [(col + 0.5) * 0.1, (row + 0.5) * 0.1])
+    assert 0.0 <= snapped[0, 0] <= 10.0 and 0.0 <= snapped[0, 1] <= 10.0
+    # and it moved by at most max_cells cells
+    assert abs(snapped[0, 0] - stations[0, 0]) <= 0.35
+    assert abs(snapped[0, 1] - stations[0, 1]) <= 0.35
+
+
+def test_interior_obstacle_cell_is_detected():
+    region = _square(np.array([5.05, 5.05]), 0.5)
+    free = _free_map()
+    assert _is_obstacle_free(region, free, 0.1) is True
+
+    # Cell (52, 52) lies strictly inside the polygon and contains none of the
+    # vertices, edge midpoints or the centre.
+    blocked = _free_map()
+    blocked[52, 52] = 1
+    assert _is_obstacle_free(region, blocked, 0.1) is False
