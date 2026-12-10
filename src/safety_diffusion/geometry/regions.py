@@ -40,6 +40,13 @@ from .halfspaces import (
 
 REGION_LENGTH = 160
 ORIGINAL_REGION_COUNT = 80
+CENTRE_RULES = ("chebyshev_guide", "centroid", "adapter")
+"""Where a region's Gauge centre comes from.
+
+`chebyshev_guide` is the V1 two-stage rule (largest inscribed circle, guide point
+as the stage-2 tie break, needs the stations). `centroid` is the area centroid of
+the polygon. `adapter` keeps whatever centre Neural-IRIS returned.
+"""
 
 
 class RegionValidityError(RuntimeError):
@@ -143,6 +150,27 @@ def _with_chebyshev_centre(region: Region, guide_point: np.ndarray,
             moved)
 
 
+def _with_centroid(region: Region, what: str) -> Region:
+    """The same polygon with its area centroid as the Gauge centre.
+
+    The centroid of a convex polygon is strictly inside it, so every offset stays
+    positive; `radius` then reports the real boundary margin `min_j (b_j - a_j c)`
+    at that centre, which is smaller than the largest inscribed circle unless the
+    polygon is symmetric.
+    """
+    try:
+        centre = centroid(region.vertices)
+    except GeometryError as exc:
+        raise RegionValidityError(f"{what}: {exc}") from exc
+    offsets = region.bias - region.A @ centre
+    if not np.all(offsets > 0.0):
+        raise RegionValidityError(
+            f"{what}: centroid is not strictly inside (min d = {offsets.min():.3e})"
+        )
+    return Region(A=region.A, bias=region.bias, centre=centre, vertices=region.vertices,
+                  kind=region.kind, radius=float(offsets.min()))
+
+
 def _covers(region: Region, point: np.ndarray, tol: float = 1e-9) -> bool:
     return bool(np.all(region.A @ np.asarray(point, dtype=np.float64) <= region.bias + tol))
 
@@ -190,7 +218,8 @@ def build_region_sequence(regions: Sequence[Any], length: int = REGION_LENGTH,
                           on_invalid: str = "raise",
                           stations_m: Optional[np.ndarray] = None,
                           blocked: Optional[np.ndarray] = None,
-                          resolution_m: float = 0.1) -> RegionSequence:
+                          resolution_m: float = 0.1,
+                          centre_rule: Optional[str] = None) -> RegionSequence:
     """Build the padded 160-region sequence from 80 adapter regions.
 
     With `stations_m` (80 guide points in the map frame the adapter works in)
@@ -200,6 +229,10 @@ def build_region_sequence(regions: Sequence[Any], length: int = REGION_LENGTH,
     midpoint of the two stations it joins. `diagnostics["centre_rule"]` is then
     `"chebyshev_guide"`. Without `stations_m` the adapter points are kept and
     `diagnostics["centre_rule"]` is `"adapter"`.
+
+    `centre_rule` overrides that default. `"centroid"` takes the area centroid of
+    every region and of every overlap, which needs no stations and needs no
+    Chebyshev solve; `"chebyshev_guide"` requires `stations_m`.
 
     `on_invalid="raise"` (the default) refuses a sample that contains a region
     without a usable interior, which is what the training data build uses.
@@ -222,7 +255,12 @@ def build_region_sequence(regions: Sequence[Any], length: int = REGION_LENGTH,
         raise RegionValidityError(
             f"expected {ORIGINAL_REGION_COUNT} stations, got {len(stations)}"
         )
-    centre_rule = "adapter" if stations is None else "chebyshev_guide"
+    if centre_rule is None:
+        centre_rule = "adapter" if stations is None else "chebyshev_guide"
+    if centre_rule not in CENTRE_RULES:
+        raise ValueError(f"unknown centre_rule {centre_rule!r}; expected one of {CENTRE_RULES}")
+    if centre_rule == "chebyshev_guide" and stations is None:
+        raise RegionValidityError("centre_rule='chebyshev_guide' needs stations_m")
     radii: List[float] = []
     stage2_moved = 0
     guide_distances: List[float] = []
@@ -233,6 +271,10 @@ def build_region_sequence(regions: Sequence[Any], length: int = REGION_LENGTH,
 
     def _centre(region: Region, guide_point: np.ndarray, what: str) -> Region:
         nonlocal stage2_moved
+        if centre_rule == "centroid":
+            centred = _with_centroid(region, what)
+            radii.append(centred.radius)
+            return centred
         centred, moved = _with_chebyshev_centre(region, guide_point, what)
         radii.append(centred.radius)
         stage2_moved += int(moved)
@@ -257,8 +299,9 @@ def build_region_sequence(regions: Sequence[Any], length: int = REGION_LENGTH,
     for i, region in enumerate(regions):
         try:
             built = _from_adapter_region(region, "original")
-            if stations is not None:
-                built = _centre(built, stations[i], f"original region at station {i}")
+            if centre_rule != "adapter":
+                guide_point = stations[i] if stations is not None else built.centre
+                built = _centre(built, guide_point, f"original region at station {i}")
             raw.append(built)
         except RegionValidityError as exc:
             if on_invalid == "raise":
@@ -272,8 +315,8 @@ def build_region_sequence(regions: Sequence[Any], length: int = REGION_LENGTH,
     for i in range(len(originals) - 1):
         try:
             built = _overlap_region(originals[i], originals[i + 1], i + 1)
-            if stations is not None:
-                midpoint = 0.5 * (stations[i] + stations[i + 1])
+            if centre_rule != "adapter":
+                midpoint = 0.5 * (stations[i] + stations[i + 1]) if stations is not None else built.centre
                 built = _centre(built, midpoint, f"overlap O_{i + 1}")
             overlaps_raw.append(built)
         except RegionValidityError as exc:
@@ -336,6 +379,8 @@ def build_region_sequence(regions: Sequence[Any], length: int = REGION_LENGTH,
 
     diagnostics = {
         "centre_rule": centre_rule,
+        "radius_kind": {"chebyshev_guide": "chebyshev",
+                        "centroid": "centroid_margin"}.get(centre_rule, "none"),
         "chebyshev_radius_min": float(np.min(radii)) if radii else None,
         "chebyshev_radius_median": float(np.median(radii)) if radii else None,
         "stage2_moved": int(stage2_moved),

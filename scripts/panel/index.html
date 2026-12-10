@@ -1,0 +1,128 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>安全约束扩散规划 · 可视化面板</title>
+<link rel="stylesheet" href="/panel.css">
+</head>
+<body>
+<header class="topbar">
+  <h1>安全约束扩散规划 · 可视化面板</h1>
+  <div class="status">
+    <span id="status-dot" class="dot dot-wait"></span>
+    <span id="status-text">模型加载中…</span>
+    <span id="status-note" class="note"></span>
+  </div>
+</header>
+
+<main class="layout">
+  <section class="canvas-pane">
+    <div class="canvas-wrap">
+      <canvas id="map-canvas" width="760" height="760"></canvas>
+    </div>
+    <ul class="legend">
+      <li><span class="chip chip-start">S</span>起点</li>
+      <li><span class="chip chip-goal">G</span>终点</li>
+      <li><span class="chip chip-guidance"></span>guidance 预测点</li>
+      <li><span class="chip chip-gauge"></span>gauge 预测点</li>
+      <li><span class="chip chip-sample"></span>噪声样本（空心环）</li>
+      <li><span class="chip chip-region"></span>凸区域</li>
+      <li><span class="chip chip-ellipse"></span>内接椭圆</li>
+      <li><span class="chip chip-centre"></span>区域 Gauge 中心</li>
+    </ul>
+  </section>
+
+  <aside class="sidebar">
+    <div class="card">
+      <h2>地图</h2>
+      <div class="row">
+        <label for="map-id">地图 id</label>
+        <input id="map-id" type="number" value="233" min="0" step="1">
+        <button id="load-map" type="button">载入</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>端点</h2>
+      <div class="row">
+        <label for="traj-k">轨迹索引</label>
+        <input id="traj-k" type="number" value="14" min="0" step="1">
+        <button id="load-traj" type="button">载入数据集端点</button>
+      </div>
+      <p class="hint">地图上点击：第一次设起点 S，第二次设终点 G，第三次重新设起点。</p>
+    </div>
+
+    <div class="card">
+      <h2>生成</h2>
+      <div class="row">
+        <label for="sel-centre">区域中心</label>
+        <select id="sel-centre">
+          <option value="chebyshev_guide" selected>Chebyshev（当前口径）</option>
+          <option value="centroid">面积质心</option>
+        </select>
+      </div>
+      <div class="row">
+        <label for="sel-gsteps">引导步数</label>
+        <select id="sel-gsteps">
+          <option value="20" selected>20 步（DDPM，标准）</option>
+          <option value="10">10 步（DDIM）</option>
+          <option value="6">6 步（DDIM）</option>
+        </select>
+      </div>
+      <div class="row">
+        <label for="sel-steps">约束步数</label>
+        <select id="sel-steps">
+          <option value="80" selected>80 步（DDPM，最平滑）</option>
+          <option value="40">40 步（DDIM）</option>
+          <option value="20">20 步（DDIM）</option>
+          <option value="10">10 步（DDIM，最快）</option>
+        </select>
+      </div>
+      <button id="generate" class="primary" type="button" disabled>生成扩散路径</button>
+    </div>
+
+    <div class="card">
+      <h2>叠加</h2>
+      <label class="check"><input id="chk-regions" type="checkbox" checked>显示凸区域</label>
+      <label class="check"><input id="chk-ellipses" type="checkbox" checked>显示椭圆</label>
+      <label class="check"><input id="chk-sample" type="checkbox" checked>显示噪声样本（空心环，全程）</label>
+      <label class="check"><input id="chk-centres" type="checkbox">显示区域中心（对比中心规则）</label>
+      <div class="row">
+        <label for="sel-every">每 N 个</label>
+        <select id="sel-every">
+          <option value="1">1</option>
+          <option value="4">4</option>
+          <option value="8" selected>8</option>
+          <option value="16">16</option>
+        </select>
+      </div>
+      <div class="row">
+        <label for="sel-zoom">偏差放大</label>
+        <select id="sel-zoom">
+          <option value="1" selected>×1 真实位置</option>
+          <option value="10">×10</option>
+          <option value="50">×50</option>
+        </select>
+      </div>
+      <label class="check"><input id="chk-search" type="checkbox">显示安全搜索路径</label>
+      <label class="check"><input id="chk-guide" type="checkbox">显示网络引导</label>
+    </div>
+
+    <div class="card">
+      <h2>结果</h2>
+      <dl id="info" class="info"></dl>
+      <ul id="warnings" class="warnings"></ul>
+    </div>
+  </aside>
+</main>
+
+<footer class="frame-bar">
+  <button id="play" type="button" disabled>播放</button>
+  <input id="slider" type="range" min="0" max="99" value="0" step="1" disabled>
+  <div id="frame-info" class="frame-info">尚未生成</div>
+</footer>
+
+<script src="/panel.js"></script>
+</body>
+</html>

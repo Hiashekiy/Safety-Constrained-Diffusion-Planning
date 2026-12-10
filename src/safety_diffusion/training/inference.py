@@ -94,7 +94,9 @@ class GaugeSampler:
                  num_timesteps: int = NUM_TIMESTEPS, device: str = "cpu",
                  clip_latent: Optional[float] = None,
                  on_inverse_failure: str = "raise",
-                 constrained_noise_scale: float = CONSTRAINED_NOISE_SCALE):
+                 constrained_noise_scale: float = CONSTRAINED_NOISE_SCALE,
+                 constrained_steps: Optional[int] = None,
+                 guidance_steps: Optional[int] = None):
         if float(constrained_noise_scale) < 0.0:
             raise ValueError(
                 f"constrained_noise_scale must be non-negative, got {constrained_noise_scale}"
@@ -112,6 +114,9 @@ class GaugeSampler:
         self.clip_latent = clip_latent
         self.on_inverse_failure = on_inverse_failure
         self.constrained_noise_scale = float(constrained_noise_scale)
+        self.timesteps = self._timestep_plan(guidance_steps, constrained_steps)
+        self.constrained_steps = sum(1 for t in self.timesteps
+                                     if t < self.num_timesteps - GUIDANCE_STEPS)
         if alphas_cumprod is None:
             from ..gauge.schedule import diffusion_schedule
 
@@ -127,6 +132,87 @@ class GaugeSampler:
         self.betas = np.asarray(betas, dtype=np.float64)
 
     # -- helpers -----------------------------------------------------------------
+    @staticmethod
+    def _subsample(high: int, low: int, count: Optional[int], power: float = 2.0) -> List[int]:
+        """`count` timesteps from high down to low, both ends included.
+
+        The spacing is denser at the high-noise end (`power` = 2), where the
+        clean estimate is roughest and an extra step pays the most.
+        """
+        total = high - low
+        if total <= 0:
+            return [high]
+        if count is None or count >= total + 1:
+            return list(range(high, low - 1, -1))
+        count = int(count)
+        if count < 2:
+            raise ValueError(
+                f"a step count must be at least 2 to span {high}..{low}, got {count}"
+            )
+        picks: List[int] = []
+        for index in range(count):
+            share = (index / (count - 1)) ** power
+            timestep = int(round(high - share * total))
+            if timestep not in picks:
+                picks.append(timestep)
+        for timestep in range(low, high + 1):
+            if len(picks) >= count:
+                break
+            if timestep not in picks:
+                picks.append(timestep)
+        return sorted(picks, reverse=True)[:count]
+
+    def _timestep_plan(self, guidance_steps: Optional[int],
+                       constrained_steps: Optional[int]) -> List[int]:
+        """Timesteps to visit, descending: the guidance block down to the switch,
+        then the constrained block down to 0. Either block can be subsampled.
+
+        A subsampled block cannot use the DDPM posterior (it needs consecutive
+        timesteps), so those steps are taken with the deterministic DDIM update.
+        """
+        switch = self.num_timesteps - GUIDANCE_STEPS
+        for name, count, limit in (("guidance_steps", guidance_steps, GUIDANCE_STEPS),
+                                   ("constrained_steps", constrained_steps,
+                                    self.num_timesteps - GUIDANCE_STEPS)):
+            if count is not None and not 2 <= int(count) <= limit:
+                raise ValueError(f"{name} must be between 2 and {limit}, got {count}")
+        guidance = self._subsample(self.num_timesteps - 1, switch, guidance_steps)
+        constrained = self._subsample(switch - 1, 0, constrained_steps)
+        if guidance[-1] != switch:
+            raise ValueError("the guidance block must end on the switch timestep")
+        return guidance + constrained
+        total = self.num_timesteps - GUIDANCE_STEPS
+        if constrained_steps is not None:
+            constrained_steps = int(constrained_steps)
+            if not 1 <= constrained_steps <= total:
+                raise ValueError(
+                    f"constrained_steps must be between 1 and {total}, got {constrained_steps}"
+                )
+        guidance = list(range(self.num_timesteps - 1, total - 1, -1))
+        if constrained_steps is None or constrained_steps >= total:
+            constrained = list(range(total - 1, -1, -1))
+        else:
+            # Denser at high t: the clean estimate is roughest right after the
+            # switch (crease 0.56 m at t=79 down to 0.011 m at t=0), so the
+            # early steps pay. Measured on 150:3 with 40 steps, this shape
+            # gives ADE 0.092 m / crease 0.051 m against 0.137 / 0.137 uniform.
+            picks: List[int] = []
+            span = total - 1
+            for index in range(constrained_steps):
+                share = (index / (constrained_steps - 1)) ** 2.0 if constrained_steps > 1 else 0.0
+                timestep = int(round(span - share * span))
+                if timestep not in picks:
+                    picks.append(timestep)
+            # rounding collapses neighbours at the dense end, so top the list
+            # up from the largest timesteps that are still free
+            for timestep in range(span, -1, -1):
+                if len(picks) >= constrained_steps:
+                    break
+                if timestep not in picks:
+                    picks.append(timestep)
+            constrained = sorted(picks, reverse=True)
+        return guidance + constrained
+
     def _alpha(self, t: int) -> float:
         return float(self.alphas_cumprod[int(t)])
 
@@ -155,6 +241,18 @@ class GaugeSampler:
         if clip is not None:
             x0 = np.clip(x0, -clip, clip)
         return x0
+
+    def _ddim_step(self, latent: np.ndarray, eps: np.ndarray, t: int, t_next: int,
+                   clip: Optional[float] = None) -> np.ndarray:
+        """Deterministic DDIM update from t to t_next (eta = 0).
+
+        Used only when the constrained phase skips timesteps: the DDPM posterior
+        is defined for t -> t - 1 and has no meaning across a gap.
+        """
+        alpha = self._alpha(t)
+        alpha_next = self._alpha(t_next)
+        x0 = self._x0_from_eps(latent, eps, t, clip=clip)
+        return np.sqrt(alpha_next) * x0 + np.sqrt(1.0 - alpha_next) * eps
 
     def _ddpm_step(self, latent: np.ndarray, eps: np.ndarray, t: int,
                    rng: np.random.Generator,
@@ -291,7 +389,10 @@ class GaugeSampler:
         endpoint_latents: Optional[Tuple[np.ndarray, np.ndarray]] = None
         switch_t = self.num_timesteps - GUIDANCE_STEPS
 
-        for t in range(self.num_timesteps - 1, -1, -1):
+        plan = self.timesteps
+        for position, t in enumerate(plan):
+            t_next = plan[position + 1] if position + 1 < len(plan) else None
+            skips = t_next is not None and t_next != t - 1
             n = (self.num_timesteps - 1) - t
             entry: Dict[str, Any] = {"t": t, "n": n}
             if self.clip_latent is not None:
@@ -309,9 +410,13 @@ class GaugeSampler:
                         self._x0_from_eps(z, eps_np, t, clip=CLIP_SAMPLE_RANGE),
                         start_np, goal_np)
                 if record_steps:
+                    # x_t is the state entering this step: the noisy sample itself.
+                    # The clean estimate alone looks frozen once it has converged,
+                    # so a visualiser needs both to show the diffusion happening.
                     trajectory_steps.append({
                         "t": int(t), "n": int(n), "stage": "guidance",
-                        "lambda": float("inf"), "gate": 0.0, "x0_hat": x0_hat.copy(),
+                        "lambda": float("inf"), "gate": 0.0, "x_t": z.copy(),
+                        "x0_hat": x0_hat.copy(),
                     })
                 if at_switch:
                     guide = x0_hat.copy()
@@ -322,7 +427,10 @@ class GaugeSampler:
                         log, t, n, start_np, goal_np, regions_np, failed)
                 # every step is applied, including the last one: the original DiPPeR
                 # loop steps at t = 0 as well and returns that posterior mean
-                z = self._ddpm_step(z, eps_np, t, rng, clip_x0=CLIP_SAMPLE_RANGE)
+                if skips:
+                    z = self._ddim_step(z, eps_np, t, t_next, clip=CLIP_SAMPLE_RANGE)
+                else:
+                    z = self._ddpm_step(z, eps_np, t, rng, clip_x0=CLIP_SAMPLE_RANGE)
                 if at_switch:
                     # the guidance phase hands over an almost clean trajectory, but the
                     # reverse step at t - 1 assumes the noise level of the schedule; the
@@ -331,7 +439,7 @@ class GaugeSampler:
                     # the trajectory blows up before the constrained phase even starts
                     centre_switch = regions_np[2]
                     u0_switch = (x0_hat - centre_switch) / LATENT_NOISE_SCALE
-                    alpha_next = self._alpha(max(t - 1, 0))
+                    alpha_next = self._alpha(t_next if t_next is not None else max(t - 1, 0))
                     z = (np.sqrt(alpha_next) * u0_switch
                          + np.sqrt(1.0 - alpha_next) * rng.standard_normal(u0_switch.shape))
                     endpoint_latents = (
@@ -364,14 +472,20 @@ class GaugeSampler:
                 trajectory_steps.append({
                     "t": int(t), "n": int(n), "stage": "gauge",
                     "lambda": float(CONSTRAINED_LAMBDA), "gate": 1.0,
+                    "x_t": x_t.copy(),
                     "x0_hat": self._clamp_physical(
                         forward_map(centre + LATENT_NOISE_SCALE * self._x0_from_eps(z, eps_np, t),
                                     centre, A, bias, CONSTRAINED_LAMBDA, mask),
                         start_np, goal_np),
                 })
             entry.update({"stage": "gauge", "lambda": float(CONSTRAINED_LAMBDA), "gate": 1.0})
-            z = self._ddpm_step(z, eps_np, t, rng,
-                                noise_scale=self.constrained_noise_scale)
+            if skips:
+                # the plan jumped over timesteps, so the posterior has no
+                # meaning here; the deterministic DDIM update does
+                z = self._ddim_step(z, eps_np, t, t_next)
+            else:
+                z = self._ddpm_step(z, eps_np, t, rng,
+                                    noise_scale=self.constrained_noise_scale)
             log.record(entry)
 
         # final decode: the clean latent is mapped into the regions exactly once

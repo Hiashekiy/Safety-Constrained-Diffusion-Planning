@@ -7,7 +7,7 @@ branch: 80 uniform stations, one Neural-IRIS prediction each, then the
 
 from __future__ import annotations
 
-from typing import List, Optional, Tuple
+from typing import Any, List, Optional, Tuple
 
 import numpy as np
 
@@ -63,19 +63,18 @@ def snap_stations_to_free(stations_m: np.ndarray, blocked: np.ndarray, resolutio
     return out, moved, unrepaired
 
 
-def regions_from_guide(guide_m: np.ndarray, blocked: np.ndarray, adapter,
-                       stations: int = ORIGINAL_REGION_COUNT, length: int = REGION_LENGTH,
-                       resolution_m: float = RESOLUTION_M,
-                       snap: bool = True, on_invalid: str = "raise") -> Tuple[RegionSequence, np.ndarray]:
-    """Return the region sequence in metres plus the 80 station positions in metres.
+def regions_from_guide_detailed(guide_m: np.ndarray, blocked: np.ndarray, adapter,
+                              stations: int = ORIGINAL_REGION_COUNT, length: int = REGION_LENGTH,
+                              resolution_m: float = RESOLUTION_M,
+                              snap: bool = True, on_invalid: str = "raise",
+                              centre_rule: Optional[str] = None
+                              ) -> Tuple[RegionSequence, np.ndarray, List[Any]]:
+    """`regions_from_guide` plus the adapter regions, one per station.
 
-    `guide_m` is the guide trajectory in the dataset world frame (\[-5, 5\] m).
-    With `snap=True` stations that land on a wall cell move to the nearest free
-    cell centre before the adapter runs; the returned stations are the repaired
-    ones. A station that cannot be repaired raises, and with
-    `on_invalid="copy_previous"` the returned sequence carries `valid=False`
-    whenever a copied region could not be verified against its station and the
-    map.
+    The extra list carries each station's inscribed ellipse (`centre`, `a`, `b`,
+    `theta` in metres) so a visualiser can draw the ellipse next to the polygon.
+    Building the sequence through this function and through `regions_from_guide`
+    is the same computation.
     """
     stations_m = fixed_count_stations(np.asarray(guide_m, dtype=np.float64) + 0.5 * MAP_SIZE_M, int(stations))
     if snap:
@@ -86,8 +85,30 @@ def regions_from_guide(guide_m: np.ndarray, blocked: np.ndarray, adapter,
             )
     regions = adapter.infer(blocked, stations_m, resolution_m=resolution_m, batch_size=int(stations))
     seq = build_region_sequence(regions, length=length, on_invalid=on_invalid,
-                                stations_m=stations_m, blocked=blocked, resolution_m=resolution_m)
-    return seq, stations_m - 0.5 * MAP_SIZE_M
+                                stations_m=stations_m, blocked=blocked, resolution_m=resolution_m,
+                                centre_rule=centre_rule)
+    return seq, stations_m - 0.5 * MAP_SIZE_M, list(regions)
+
+
+def regions_from_guide(guide_m: np.ndarray, blocked: np.ndarray, adapter,
+                       stations: int = ORIGINAL_REGION_COUNT, length: int = REGION_LENGTH,
+                       resolution_m: float = RESOLUTION_M,
+                       snap: bool = True, on_invalid: str = "raise",
+                       centre_rule: Optional[str] = None) -> Tuple[RegionSequence, np.ndarray]:
+    """Return the region sequence in metres plus the 80 station positions in metres.
+
+    `guide_m` is the guide trajectory in the dataset world frame (\[-5, 5\] m).
+    With `snap=True` stations that land on a wall cell move to the nearest free
+    cell centre before the adapter runs; the returned stations are the repaired
+    ones. A station that cannot be repaired raises, and with
+    `on_invalid="copy_previous"` the returned sequence carries `valid=False`
+    whenever a copied region could not be verified against its station and the
+    map.
+    """
+    seq, stations, _ = regions_from_guide_detailed(
+        guide_m, blocked, adapter, stations=stations, length=length, resolution_m=resolution_m,
+        snap=snap, on_invalid=on_invalid, centre_rule=centre_rule)
+    return seq, stations
 
 
 def regions_to_unit_box(seq: RegionSequence, map_size_m: float = MAP_SIZE_M):

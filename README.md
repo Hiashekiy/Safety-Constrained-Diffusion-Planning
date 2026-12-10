@@ -17,6 +17,27 @@
 $env:PYTHONPATH="src"; & "E:\CondaEnvData\envs\GGMPC\python.exe" scripts\demo_safe_guide_pipeline.py --pairs "233:14,213:58,200:3"
 ```
 
+面板式交互：加载任意 maze 地图，在地图上点选起点与终点，逐帧查看前 20 步引导与后 80 步约束扩散的每一步预测点；约束阶段同时画出 160 个凸区域和 80 个内接椭圆。
+
+双击仓库根目录的 `run_panel.bat` 即可（会打开浏览器），或手动启动：
+
+```powershell
+$env:PYTHONPATH="src"; & "E:\CondaEnvData\envs\GGMPC\python.exe" scripts\panel_server.py --device cuda
+# 浏览器打开 http://127.0.0.1:8765
+```
+
+`run_panel.bat [port] [device]` 默认 `8765 cuda`，解释器可用环境变量 `GGMPC_PYTHON` 覆盖；设 `PANEL_NO_BROWSER=1` 则不自动开浏览器。同一端口只允许一个实例，第二个会直接退出报错。
+
+面板的「引导步数」可以单独压缩：引导块从 20 步缩到 10 或 6 步（同样用 DDIM 跨越间隔），实测 150:3 上引导 ADE 从 0.084 m 变成 0.072/0.075 m、最终 ADE 0.064 → 0.069/0.062 m、折痕不变（约 0.011 m），几乎零代价。引导 10 步 + 约束 10 步只有 20 次前向，ADE 0.125 m、折痕 0.128 m，仍然零撞墙。
+
+面板的「约束步数」可以把约束阶段从 80 步 DDPM 缩到 40/20/10 步：少于 80 步时跳过的间隔改用确定性 DDIM 更新（DDPM 后验只对相邻时间步有定义），步点按平方律向高噪声端加密。实测 150:3 上 40 步的 ADE 从 0.064 m 升到 0.077 m、折痕从 0.011 m 升到 0.025 m，20 步是 0.107 / 0.086 m，10 步是 0.130 / 0.165 m，三者都仍然零撞墙、100% 落在区域内。
+
+面板的「区域中心」可以在两种 Gauge 中心规则间切换：Chebyshev（训练与缓存用的口径）和面积质心（对比用，区域多边形不变，只换参考点，抖动约减半但缺少训练口径的支持）。勾上「显示区域中心」可以直接看两者的中心点差异。
+
+生成后会自动播放一遍扩散过程：每帧画两个点层，实心是这一步的干净预测 $\hat{x}_0$，空心环是进入这一步的噪声样本 $x_t$。噪声样本从 $t=99$（引导阶段，纯噪声，与预测平均相差 9.9 m）一直画到 $t=0$，约束开始之前同样在画；帧信息栏给出调度噪声 $\sqrt{1-\bar\alpha_t}$ 与当前帧到最终轨迹的平均偏差。由于约束阶段在切换时就已收敛到 0.2 m 以内、之后每步只精修几毫米，「偏差放大 ×10/×50」可以把这一过程按比例拉开展示（×1 为真实位置）。
+
+面板一次采样约 2 秒（RTX 4070）。起终点可以直接点地图，也可以按 `--map` 对应的数据集轨迹前 160 点窗口的首尾快速填入。凸区域由采样器自己的引导经 field-guided 搜索得到，与上面的主入口同一条链路；因此任意起终点都可用，不依赖带标签轨迹。后端与前端共用 `scripts/panel_server.py` 顶部 docstring 里的 JSON 契约。
+
 本节以下的内容记录工程结构与早期实验，其中 180 点 / 90 站点 / 776,640 参数等数字属于旧口径，以主方案文档为准。
 
 ## 目录结构
@@ -63,6 +84,9 @@ Safety-Constrained Diffusion Planning/
 │       └─ train.py             训练循环与运行摘要
 ├─ scripts/
 │   ├─ demo_safe_guide_pipeline.py  主入口：安全引导 + 区域 + 采样，支持 --pairs 批量
+│   ├─ panel_server.py          可视面板后端：本地http服务，一次请求跑完整条链路并回 100 帧
+│   ├─ profile_pipeline.py      单次规划的分阶段计时（批次 1，逐段打印耗时与占比）
+│   ├─ panel/                   可视面板前端：index.html / panel.js / panel.css（原生 JS）
 │   ├─ train_gauge.py           训练 side branch（--cache-dir / --epochs / --out）
 │   ├─ audit_baseline_collisions.py / audit_gauge_on_collisions.py / audit_collision_stability.py  碰撞审计
 │   ├─ visualise_regions.py / visualise_trained_model.py / visualise_sampling.py  可视化
