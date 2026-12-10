@@ -34,6 +34,7 @@ from .halfspaces import (
     area,
     centroid,
     halfspaces_from_vertices,
+    intersect_halfspaces,
     intersect_polygons,
     normalise_halfspaces,
 )
@@ -115,7 +116,10 @@ def _from_adapter_region(region: Any, kind: str) -> Region:
 
 
 def _overlap_region(left: Region, right: Region, index: int) -> Region:
-    vertices = intersect_polygons(left.vertices, right.vertices)
+    vertices = intersect_halfspaces((left.A, left.bias), (right.A, right.bias))
+    if vertices is None:
+        # fall back to the polygon routine for a numerically awkward pair
+        vertices = intersect_polygons(left.vertices, right.vertices)
     if vertices is None:
         raise RegionValidityError(f"overlap O_{index} is empty or degenerate")
     centre = centroid(vertices)

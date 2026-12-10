@@ -84,3 +84,16 @@ def test_both_blocks_can_be_short_at_once(fake_policy):
 def test_a_guidance_block_below_two_steps_is_refused(fake_policy, count):
     with pytest.raises(ValueError):
         _sampler(fake_policy, guidance_steps=count)
+
+def test_cuda_graphs_are_never_attempted_on_cpu(fake_policy):
+    """The flag must stay inert off CUDA: capture is a CUDA-only path."""
+    start = np.array([[-0.8, -0.6]])
+    goal = np.array([[0.7, 0.5]])
+    regions = square_regions(1, 160, start, goal, 0.35)
+    sampler = _sampler(fake_policy, use_cuda_graph=True)
+    result = sampler.sample(
+        image=torch.zeros(1, 3, 100, 100), start=torch.tensor(start, dtype=torch.float32),
+        goal=torch.tensor(goal, dtype=torch.float32),
+        region_provider=lambda guide, device: regions, seed=0)
+    assert sampler._graphs == {}
+    assert result["trajectory"].shape == (1, 160, 2)

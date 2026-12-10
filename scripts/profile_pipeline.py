@@ -49,7 +49,7 @@ STAGES = [
     ("switch_search", "安全路径搜索（field-guided）", "plan"),
     ("switch_smooth", "路径平滑与抽稀", "plan"),
     ("switch_iris", "Neural-IRIS 区域（80 站）", "plan"),
-    ("switch_chebyshev", "区域序列与 Chebyshev 中心（160 区）", "plan"),
+    ("switch_chebyshev", "区域序列与中心计算（160 区，按 centre_rule）", "plan"),
     ("encode_obs", "地图/起终点条件编码", "plan"),
     ("constrained_network", "约束阶段网络前向（80 次）", "plan"),
     ("forward_map", "Gauge 正映射解码（每步 x_t 与 x0_hat）", "plan"),

@@ -25,7 +25,7 @@ GET /api/traj?mid=233&k=14
 
 POST /api/sample  body {"mid": int, "start_unit": [x, y], "goal_unit": [x, y],
                         "seed": int|null,
-                        "centre_rule": "chebyshev_guide"|"centroid",  # 区域中心规则
+                        "centre_rule": "chebyshev_guide"|"centroid",  # 区域中心规则，默认 centroid
                         "constrained_steps": 1..80|null}  # 约束阶段步数，少于此数用 DDIM
     200 {"map": int, "seed": int, "centre_rule": str, "constrained_steps": int|null,
          "elapsed_s": float,
@@ -161,7 +161,8 @@ class PanelCore:
             self._alphas = diffusion_schedule()["alphas_cumprod"]
             self.sampler = GaugeSampler(
                 policy, alphas_cumprod=self._alphas,
-                device=self.device, on_inverse_failure="mark")
+                device=self.device, on_inverse_failure="mark",
+                use_cuda_graph=(self.device == "cuda"))
             self.ready = True
             print("model ready on %s" % self.device, flush=True)
         except Exception as exc:  # keep the server alive so the page can show it
@@ -198,7 +199,7 @@ class PanelCore:
 
     # -- the sample ----------------------------------------------------------
     def sample(self, mid: int, start_unit, goal_unit, seed: Optional[int],
-               centre_rule: str = "chebyshev_guide",
+               centre_rule: str = "centroid",
                constrained_steps: Optional[int] = None,
                guidance_steps: Optional[int] = None) -> Dict[str, Any]:
         if not self.ready:
@@ -264,6 +265,7 @@ class PanelCore:
             return self.sampler
         return GaugeSampler(self.sampler.policy, alphas_cumprod=self._alphas,
                             device=self.device, on_inverse_failure="mark",
+                            use_cuda_graph=self.sampler.use_cuda_graph,
                             constrained_steps=None if constrained_steps is None else int(constrained_steps),
                             guidance_steps=None if guidance_steps is None else int(guidance_steps))
 
@@ -310,7 +312,7 @@ class PanelCore:
     # -- payload -------------------------------------------------------------
     def _payload(self, mid: int, seed: Optional[int], start_unit, goal_unit,
                  result, trace, elapsed: float, warnings: List[str],
-                 centre_rule: str = "chebyshev_guide",
+                 centre_rule: str = "centroid",
                  constrained_steps: Optional[int] = None,
                  guidance_steps: Optional[int] = None) -> Dict[str, Any]:
         seq = trace["seq"]
@@ -466,7 +468,7 @@ class PanelHandler(BaseHTTPRequestHandler):
             payload = self.core.sample(int(body["mid"]), body["start_unit"],
                                        body["goal_unit"],
                                        None if seed is None else int(seed),
-                                       str(body.get("centre_rule", "chebyshev_guide")),
+                                       str(body.get("centre_rule", "centroid")),
                                        None if steps is None else int(steps),
                                        None if gsteps is None else int(gsteps))
             self._json(200, payload)
