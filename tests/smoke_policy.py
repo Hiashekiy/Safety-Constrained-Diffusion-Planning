@@ -13,8 +13,10 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from safety_diffusion.data import MazeDataset
+from safety_diffusion.data.gauge_dataset import trajectory_window
 from safety_diffusion.gauge import gauge_values
 from safety_diffusion.geometry import build_region_sequence
+from safety_diffusion.geometry.regions import ORIGINAL_REGION_COUNT, REGION_LENGTH
 from safety_diffusion.geometry.halfspaces import to_unit_box
 from safety_diffusion.models import GaugeDiPPERPolicy
 from safety_diffusion.sampling import NeuralIRISAdapter, fixed_count_stations
@@ -26,9 +28,10 @@ def main() -> int:
     torch.manual_seed(0)
     dataset = MazeDataset()
     blocked, traj, _ = dataset.sample(0, 0)
-    stations = fixed_count_stations(traj + 5.0, 90)
+    window = trajectory_window(traj, REGION_LENGTH) + 5.0
+    stations = fixed_count_stations(window, ORIGINAL_REGION_COUNT)
     regions = NeuralIRISAdapter(crop_m=2.0, patch_size=128, device="cpu").infer(
-        blocked, stations, resolution_m=0.1, batch_size=90)
+        blocked, stations, resolution_m=0.1, batch_size=ORIGINAL_REGION_COUNT)
     seq = build_region_sequence(regions)
 
     A_n, bias_n, centre_n = to_unit_box(seq.A, seq.bias, seq.centre)
@@ -39,7 +42,7 @@ def main() -> int:
     centre = torch.tensor(centre_n, dtype=torch.float32)[None].repeat(2, 1, 1)
     mask = torch.tensor(seq.mask, dtype=torch.bool)[None].repeat(2, 1, 1)
 
-    gt = fixed_count_stations(traj + 5.0, 180)
+    gt = window
     g = gauge_values(gt, seq.centre, seq.A, seq.bias, seq.mask)
     print("gauge of gt: max %.4f" % g.max())
 
@@ -49,7 +52,7 @@ def main() -> int:
     print("loaded in %.1f s" % (time.time() - start))
     print("parameter counts", policy.parameter_counts())
 
-    sample = torch.rand(2, 180, 2) * 2.0 - 1.0
+    sample = torch.rand(2, REGION_LENGTH, 2) * 2.0 - 1.0
     timestep = torch.tensor([50, 50])
     image = torch.zeros(2, 3, 100, 100)
     coords = torch.tensor([[-0.5, -0.5], [0.5, 0.5]])

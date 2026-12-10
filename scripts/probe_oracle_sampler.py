@@ -19,8 +19,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from safety_diffusion.data import MazeDataset
-from safety_diffusion.gauge import (CONSTRAINED_LAMBDA, diffusion_schedule,
-                                    gauge_values, inverse_map)
+from safety_diffusion.gauge import (CONSTRAINED_LAMBDA, LATENT_NOISE_SCALE,
+                                    diffusion_schedule, gauge_values, inverse_map)
 from safety_diffusion.sampling import NeuralIRISAdapter, fixed_count_stations
 from safety_diffusion.sampling.regions import regions_from_guide, regions_to_unit_box
 from safety_diffusion.training import GaugeSampler
@@ -30,7 +30,7 @@ class OraclePolicy:
     """Returns the noise that would produce a fixed clean trajectory."""
 
     def __init__(self, target: np.ndarray, regions, alphas_cumprod: np.ndarray):
-        self.target = target            # (1, 180, 2) unit box
+        self.target = target            # (1, 160, 2) unit box
         self.regions = regions
         self.alphas = alphas_cumprod
 
@@ -44,11 +44,14 @@ class OraclePolicy:
         A, bias, centre, mask = self.regions
         latent = sample.detach().numpy().astype(np.float64)
         if polygon_gate > 0.0:
-            # the constrained phase feeds the network x_t = F_{P,1}(z_t)
+            # the constrained phase feeds the network x_t = F_{P,1}(c + s u_t), while
+            # the sampler carries u = (z - c) / s: invert the map, then undo the scale
             latent = inverse_map(latent, centre, A, bias, CONSTRAINED_LAMBDA, mask,
                                  strict=False, max_amplification=np.inf)[0]
             target = inverse_map(self.target, centre, A, bias, CONSTRAINED_LAMBDA, mask,
                                  strict=False, max_amplification=np.inf)[0]
+            latent = (latent - centre) / LATENT_NOISE_SCALE
+            target = (target - centre) / LATENT_NOISE_SCALE
         else:
             target = self.target
         eps = (latent - np.sqrt(alpha) * target) / np.sqrt(1.0 - alpha)
@@ -61,14 +64,14 @@ def main() -> int:
     blocked, traj_m, pair = dataset.sample(0, 0)
     print(f"sample maze_0 traj_0 -> map {pair[0]} ({pair[3]})")
     adapter = NeuralIRISAdapter(crop_m=2.0, patch_size=128, device=device)
-    seq, _ = regions_from_guide(traj_m, blocked, adapter, stations=90,
+    seq, _ = regions_from_guide(traj_m, blocked, adapter, stations=80,
                                 on_invalid="copy_previous")
     if not seq.valid:
         raise SystemExit("guide regions contain unverified copies: %s"
                          % seq.diagnostics["unverified_regions"])
     A, bias, centre, mask = regions_to_unit_box(seq)
     gt_unit = (np.asarray(traj_m) + 5.0) / 5.0 - 1.0
-    target = fixed_count_stations(gt_unit, 180)
+    target = fixed_count_stations(gt_unit, 160)
     g = gauge_values(target, centre, A, bias, mask)
     print("gt gauge max %.4f, copied %d" % (float(g.max()), seq.diagnostics["copied_regions"]))
 

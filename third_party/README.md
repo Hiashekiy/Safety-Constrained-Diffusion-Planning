@@ -1,6 +1,6 @@
 # 第三方代码
 
-两个上游仓库的副本，只保留推理与训练需要的部分。原始仓库仍在 `D:\ProjectDirectory\Gauge_Diffusion_Convex_Polygon\` 下同名目录，删除的东西那里都还在。
+Neural-IRIS 是上游仓库的副本；dipper 是本项目对上游 DiPPeR 的纯 Python 推理复现（不是上游源码副本）。两者都只保留推理与训练需要的部分。原始仓库仍在 `D:\ProjectDirectory\Gauge_Diffusion_Convex_Polygon\` 下同名目录，删除的东西那里都还在。
 
 ## Neural-IRIS（43.3 MB）
 
@@ -24,8 +24,8 @@
 |---|---|
 | `src/dipper/` | 网络与策略：`nets.py`（OBS_DIM=516、ACTION_DIM=2、down_dims=(256,512,1024)） |
 | `models/model_logg_epoch_5_batch_71999.pth` | 319.7 MB，基础模型权重 |
-| `scripts/` | 训练、评测、诊断脚本，含 `build_pairing_manifest.py` |
-| `tests/` | 上游测试 |
+| `scripts/` | 仍可运行的配对/诊断脚本；依赖 `planner` / `metrics` / `viz` / `ellipsenet` / `maze_pilot` 的脚本已删除 |
+| `tests/` | 网络、权重加载、预处理、调度测试 |
 | `docs/NOTES.md`、`README.md`、`pyproject.toml`、`assets/` | 文档与配置 |
 
 删除的部分（原仓库仍有）：`demo/` 19.8 MB（历史评测图与结果 JSON）、`bench/` 1.3 MB（benchmark 输出）、`diagnostics_out/`、`.scratch/`（空目录）、`data/traj_map_pairing.csv`（与本工程 `data/traj_map_pairing.csv` 重复，只留一份）。

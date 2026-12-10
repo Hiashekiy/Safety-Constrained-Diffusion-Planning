@@ -1,13 +1,24 @@
-"""One cached training/inference sample: map, trajectories and 180 regions.
+"""One cached training/inference sample: map, a 160-point trajectory window and 160 regions.
 
 All geometry is stored in the unit box [-1, 1] that the base DiPPeR network uses.
 
+The trajectory is cut, never resampled: `trajectory_window` takes REGION_LENGTH
+consecutive points of the dataset trajectory, which keeps the ~0.05 m step the
+official DiPPeR training set uses (`action_horizon=160`). Resampling a whole
+trajectory to a fixed point count would change that step, so a trajectory with
+too few points is rejected with `TrajectoryTooShortError` instead of stretched.
+
 Guide trajectory policy (kept on purpose at this stage): when no
-`guide_trajectory` is passed, the guide *is* the ground-truth trajectory. The
+`guide_trajectory` is passed, the guide *is* the ground-truth window. The
 regions are built from that guide and the GT trajectory is simultaneously the
 supervision target of the diffusion model. This is the currently adopted GT-guide
 strategy, not data leakage, and `diagnostics["guide_is_gt"]` records which guide
 was used. Inference instead builds its regions from the predicted guide at t=90.
+
+The guide enters the Gauge centres only as the stage-2 reference point `q` of
+the two-stage Chebyshev rule: the centre is the point of the largest inscribed
+circle's centre set closest to the station, so the polygon and its safety margin
+are decided by the geometry alone.
 """
 
 from __future__ import annotations
@@ -21,13 +32,41 @@ import numpy as np
 from ..gauge.mapping import gauge_values
 from .traj_map import InvalidMapPairError
 from ..geometry.halfspaces import to_unit_box
-from ..geometry.regions import REGION_LENGTH, RegionSequence, build_region_sequence
+from ..geometry.regions import (ORIGINAL_REGION_COUNT, REGION_LENGTH, RegionSequence,
+                                build_region_sequence)
 from ..sampling.stations import fixed_count_stations
 
 MAP_SIZE_M = 10.0
 RESOLUTION_M = 0.1
 CROP_M = 2.0
 PATCH_SIZE = 128
+
+
+class TrajectoryTooShortError(ValueError):
+    """Raised when a trajectory cannot supply a full window of consecutive points."""
+
+
+def trajectory_window(points: np.ndarray, length: int = REGION_LENGTH,
+                      start: int = 0) -> np.ndarray:
+    """`length` consecutive points of a trajectory, with the dataset's own step.
+
+    The official DiPPeR training set slices `action_horizon=160` windows out of
+    trajectories whose step is about 0.05 m, so the window is cut and never
+    resampled. A trajectory that cannot supply the whole window is refused.
+    """
+    points = np.asarray(points, dtype=np.float64)
+    if points.ndim != 2 or points.shape[1] != 2:
+        raise ValueError(f"expected an (N, 2) trajectory, got {points.shape}")
+    start = int(start)
+    if start < 0:
+        raise ValueError(f"window start must be >= 0, got {start}")
+    length = int(length)
+    if points.shape[0] < start + length:
+        raise TrajectoryTooShortError(
+            f"trajectory has {points.shape[0]} points; a window of {length} from index "
+            f"{start} needs {start + length}"
+        )
+    return points[start:start + length].copy()
 
 
 @dataclass
@@ -38,17 +77,17 @@ class GaugePolygonSample:
     blocked: np.ndarray            # (H, W) uint8 binary occupancy, collision / Neural-IRIS only
     start: np.ndarray              # (2,) unit box, true first GT point
     goal: np.ndarray               # (2,) unit box, true last GT point
-    gt_trajectory: np.ndarray      # (180, 2) unit box
+    gt_trajectory: np.ndarray      # (160, 2) unit box
     guide_trajectory: np.ndarray   # (M, 2) unit box
-    A: np.ndarray                  # (180, M_edges, 2) unit normals
-    bias: np.ndarray               # (180, M_edges)
-    mask: np.ndarray               # (180, M_edges) bool
-    centre: np.ndarray             # (180, 2)
+    A: np.ndarray                  # (160, M_edges, 2) unit normals
+    bias: np.ndarray               # (160, M_edges)
+    mask: np.ndarray               # (160, M_edges) bool
+    centre: np.ndarray             # (160, 2)
     kinds: List[str]               # per region: original | overlap | terminal_copy
-    gt_inside_margin: np.ndarray   # (180,) delta_i = 1 - g_i
-    valid_mask: np.ndarray         # (180,) bool
+    gt_inside_margin: np.ndarray   # (160,) delta_i = 1 - g_i
+    valid_mask: np.ndarray         # (160,) bool
     sample_valid: bool
-    stations_m: np.ndarray         # (90, 2) metres, for figures
+    stations_m: np.ndarray         # (80, 2) metres, for figures
     diagnostics: Dict[str, Any] = field(default_factory=dict)
 
     @property
@@ -61,9 +100,14 @@ class GaugePolygonSample:
 
 def build_gauge_sample(mid: int, traj_index: int, dataset=None, adapter=None,
                        guide_trajectory: Optional[np.ndarray] = None,
-                       stations: int = 90, crop_m: float = CROP_M,
-                       patch_size: int = PATCH_SIZE, device: str = "cpu") -> GaugePolygonSample:
-    """Build one sample; `guide_trajectory` is in metres and defaults to the GT path."""
+                       stations: int = ORIGINAL_REGION_COUNT, crop_m: float = CROP_M,
+                       patch_size: int = PATCH_SIZE, device: str = "cpu",
+                       window_start: int = 0) -> GaugePolygonSample:
+    """Build one sample; `guide_trajectory` is in metres and defaults to the GT window.
+
+    Both the GT and an explicitly passed guide are cut to the same window, so the
+    regions are always built along the stretch the GT covers.
+    """
     from ..data.maze_dataset import MazeDataset
     from ..sampling.neural_iris_adapter import NeuralIRISAdapter
 
@@ -78,13 +122,15 @@ def build_gauge_sample(mid: int, traj_index: int, dataset=None, adapter=None,
     map_used = int(pair[0])
     condition = dataset.condition_image(map_used)
 
-    guide_m = traj_m if guide_trajectory is None else np.asarray(guide_trajectory, dtype=np.float64)
-    guide_m = guide_m + 0.5 * MAP_SIZE_M
+    window_m = trajectory_window(traj_m, REGION_LENGTH, window_start)
+    guide_source = window_m if guide_trajectory is None else np.asarray(guide_trajectory, dtype=np.float64)
+    guide_m = trajectory_window(guide_source, REGION_LENGTH, window_start) + 0.5 * MAP_SIZE_M
     stations_m = fixed_count_stations(guide_m, int(stations))
     regions = adapter.infer(blocked, stations_m, resolution_m=RESOLUTION_M, batch_size=int(stations))
-    seq: RegionSequence = build_region_sequence(regions, length=REGION_LENGTH)
+    seq: RegionSequence = build_region_sequence(regions, length=REGION_LENGTH,
+                                              stations_m=stations_m)
 
-    gt_m = fixed_count_stations(traj_m + 0.5 * MAP_SIZE_M, REGION_LENGTH)
+    gt_m = window_m + 0.5 * MAP_SIZE_M
     A, bias, centre = to_unit_box(seq.A, seq.bias, seq.centre, map_size_m=MAP_SIZE_M)
     gt_unit = gt_m / (0.5 * MAP_SIZE_M) - 1.0
     guide_unit = guide_m / (0.5 * MAP_SIZE_M) - 1.0
@@ -92,6 +138,7 @@ def build_gauge_sample(mid: int, traj_index: int, dataset=None, adapter=None,
     g = gauge_values(gt_unit, centre, A, bias, seq.mask)
     margin = 1.0 - g
     valid_mask = margin > 0.0
+    steps = np.linalg.norm(np.diff(window_m, axis=0), axis=1)
     diagnostics = dict(seq.diagnostics)
     diagnostics.update({
         "map_used": map_used,
@@ -102,6 +149,12 @@ def build_gauge_sample(mid: int, traj_index: int, dataset=None, adapter=None,
         "gt_invalid_regions": int((~valid_mask).sum()),
         "stations": int(stations),
         "guide_is_gt": bool(guide_trajectory is None),
+        "trajectory_points": int(len(traj_m)),
+        "window_start": int(window_start),
+        "window_length": int(REGION_LENGTH),
+        "window_step_mean_m": float(steps.mean()),
+        "window_step_max_m": float(steps.max()),
+        "window_arc_length_m": float(steps.sum()),
     })
 
     return GaugePolygonSample(

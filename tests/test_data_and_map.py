@@ -78,16 +78,82 @@ def test_training_sample_uses_the_same_condition_image(dataset, adapter):
 
 
 def test_gt_guide_is_the_default(dataset, adapter):
-    from safety_diffusion.data.gauge_dataset import build_gauge_sample
+    from safety_diffusion.data.gauge_dataset import build_gauge_sample, trajectory_window
+    from safety_diffusion.geometry.regions import REGION_LENGTH
 
     _, traj_m, _ = dataset.sample(0, 0)
+    window_m = trajectory_window(traj_m, REGION_LENGTH, 0)
     sample = build_gauge_sample(0, 0, dataset=dataset, adapter=adapter)
     assert sample.diagnostics["guide_is_gt"] is True
-    assert np.allclose(sample.guide_trajectory, (traj_m + 5.0) / 5.0 - 1.0)
+    assert np.allclose(sample.guide_trajectory, (window_m + 5.0) / 5.0 - 1.0)
+    assert np.allclose(sample.gt_trajectory, (window_m + 5.0) / 5.0 - 1.0)
     assert np.allclose(sample.start, sample.gt_trajectory[0])
     assert np.allclose(sample.goal, sample.gt_trajectory[-1])
     assert np.allclose(sample.start, (traj_m[0] + 5.0) / 5.0 - 1.0)
-    assert np.allclose(sample.goal, (traj_m[-1] + 5.0) / 5.0 - 1.0)
+    assert np.allclose(sample.goal, (traj_m[REGION_LENGTH - 1] + 5.0) / 5.0 - 1.0)
+
+
+def test_window_keeps_the_original_step(dataset, adapter):
+    """The GT is cut, not resampled: the dataset's ~0.05 m step survives."""
+    from safety_diffusion.data.gauge_dataset import build_gauge_sample
+    from safety_diffusion.geometry.regions import REGION_LENGTH
+
+    _, traj_m, _ = dataset.sample(0, 0)
+    sample = build_gauge_sample(0, 0, dataset=dataset, adapter=adapter)
+    assert sample.gt_trajectory.shape == (REGION_LENGTH, 2)
+    steps = np.linalg.norm(np.diff(sample.gt_trajectory * 5.0, axis=0), axis=1)
+    expected = np.linalg.norm(np.diff(traj_m[:REGION_LENGTH], axis=0), axis=1)
+    assert np.allclose(steps, expected)
+    assert sample.diagnostics["window_step_mean_m"] == pytest.approx(float(expected.mean()))
+    assert sample.diagnostics["window_length"] == REGION_LENGTH
+    assert sample.diagnostics["trajectory_points"] == len(traj_m)
+
+
+def test_region_centres_are_two_stage_chebyshev_centres(dataset, adapter):
+    """Original regions and overlaps alike: largest inscribed circle, guide point as tie break."""
+    from safety_diffusion.data.gauge_dataset import build_gauge_sample
+    from safety_diffusion.geometry.chebyshev import chebyshev_centre
+
+    sample = build_gauge_sample(0, 0, dataset=dataset, adapter=adapter)
+    stations = sample.stations_m / 5.0            # metres [-5, 5] -> unit box
+    assert sample.diagnostics["centre_rule"] == "chebyshev_guide"
+    assert sample.diagnostics["chebyshev_radius_min"] > 0.0
+    assert np.allclose(sample.centre[-1], sample.centre[-2])
+
+    for k in (0, 1, 2, 40, 157, 158):
+        q = stations[k // 2] if k % 2 == 0 else 0.5 * (stations[k // 2] + stations[k // 2 + 1])
+        edges = sample.mask[k]
+        centre, radius, _ = chebyshev_centre(sample.A[k][edges], sample.bias[k][edges], q)
+        assert np.allclose(sample.centre[k], centre, atol=1e-9)
+        offsets = sample.bias[k][edges] - sample.A[k][edges] @ centre
+        assert offsets.min() >= radius - 1e-9
+
+    # every centre of the whole sequence keeps a strictly positive margin
+    offsets = sample.bias - np.einsum("nmk,nk->nm", sample.A, sample.centre)
+    assert float(offsets[sample.mask].min()) > 0.0
+
+
+def _first_short_pair(dataset):
+    from safety_diffusion.geometry.regions import REGION_LENGTH
+
+    pairing = Path(__file__).resolve().parents[1] / "data" / "traj_map_pairing.csv"
+    with pairing.open(encoding="utf-8") as handle:
+        for row in csv.DictReader(handle):
+            if row["status"] == "unresolved":
+                continue
+            mid, k = int(row["map_in_name"]), int(row["traj_index"])
+            if len(dataset.trajectory(mid, k)) < REGION_LENGTH:
+                return mid, k
+    raise AssertionError("the pairing table has no trajectory shorter than the window")
+
+
+def test_short_trajectory_is_rejected(dataset, adapter):
+    """A trajectory that cannot supply 160 points is refused, never stretched."""
+    from safety_diffusion.data.gauge_dataset import TrajectoryTooShortError, build_gauge_sample
+
+    mid, k = _first_short_pair(dataset)
+    with pytest.raises(TrajectoryTooShortError):
+        build_gauge_sample(mid, k, dataset=dataset, adapter=adapter)
 
 
 def _first_unresolved_pair():
@@ -116,11 +182,13 @@ def test_out_of_map_points_count_as_hits():
 
 def test_explicit_guide_is_used_and_endpoints_stay_gt(dataset, adapter):
     from safety_diffusion.data.gauge_dataset import build_gauge_sample
+    from safety_diffusion.geometry.regions import REGION_LENGTH
 
     _, traj_m, _ = dataset.sample(0, 0)
     guide_m = traj_m + 0.05
     sample = build_gauge_sample(0, 0, dataset=dataset, adapter=adapter, guide_trajectory=guide_m)
     assert sample.diagnostics["guide_is_gt"] is False
-    assert np.allclose(sample.guide_trajectory, (guide_m + 5.0) / 5.0 - 1.0)
+    # the explicit guide is cut to the same window the GT covers
+    assert np.allclose(sample.guide_trajectory, (guide_m[:REGION_LENGTH] + 5.0) / 5.0 - 1.0)
     assert np.allclose(sample.start, (traj_m[0] + 5.0) / 5.0 - 1.0)
-    assert np.allclose(sample.goal, (traj_m[-1] + 5.0) / 5.0 - 1.0)
+    assert np.allclose(sample.goal, (traj_m[REGION_LENGTH - 1] + 5.0) / 5.0 - 1.0)

@@ -1,4 +1,4 @@
-"""Smoke test: 180 regions + gauge round trip on one maze_10k sample."""
+"""Smoke test: 160 regions + gauge round trip on one maze_10k sample."""
 
 from __future__ import annotations
 
@@ -20,7 +20,10 @@ from safety_diffusion.gauge import (
     lambda_of,
     polygon_gate,
 )
+from safety_diffusion.data.gauge_dataset import trajectory_window
 from safety_diffusion.geometry import build_region_sequence
+from safety_diffusion.geometry.chebyshev import chebyshev_centre
+from safety_diffusion.geometry.regions import ORIGINAL_REGION_COUNT, REGION_LENGTH
 from safety_diffusion.sampling import NeuralIRISAdapter, fixed_count_stations
 
 ORIGIN = 5.0
@@ -31,24 +34,34 @@ def main() -> int:
     blocked, traj, pair = dataset.sample(0, 0)
     print("sample maze_0 traj_0 ->", pair)
 
-    stations = fixed_count_stations(traj + ORIGIN, 90)
+    window = trajectory_window(traj, REGION_LENGTH) + ORIGIN
+    stations = fixed_count_stations(window, ORIGINAL_REGION_COUNT)
     adapter = NeuralIRISAdapter(crop_m=2.0, patch_size=128, device="cpu")
-    regions = adapter.infer(blocked, stations, resolution_m=0.1, batch_size=90)
+    regions = adapter.infer(blocked, stations, resolution_m=0.1, batch_size=ORIGINAL_REGION_COUNT)
     print("regions", len(regions), "crop_m", adapter.crop_m)
 
-    seq = build_region_sequence(regions, length=180)
+    seq = build_region_sequence(regions, length=REGION_LENGTH, stations_m=stations)
     print("sequence", len(seq), "kinds", seq.kinds[:4], seq.kinds[-2:])
     print("diagnostics", {k: round(v, 4) if isinstance(v, float) else v for k, v in seq.diagnostics.items()})
-    assert seq.kinds[0] == "original" and seq.kinds[1] == "overlap" and seq.kinds[178] == "original"
-    assert seq.kinds[179] == "terminal_copy"
-    assert np.allclose(seq.centre[179], seq.centre[178])
+    assert seq.kinds[0] == "original" and seq.kinds[1] == "overlap" and seq.kinds[158] == "original"
+    assert seq.kinds[159] == "terminal_copy"
+    assert np.allclose(seq.centre[159], seq.centre[158])
 
-    # centre rule: c_{2i-1} is the ellipse centre, c_{2i} the overlap centroid
-    for i in (1, 2, 45, 89):
-        assert np.allclose(seq.centre[2 * i - 2], regions[i - 1].centre)
+    # centre rule: two-stage Chebyshev, q = station for an original, midpoint for an overlap
+    assert seq.diagnostics["centre_rule"] == "chebyshev_guide"
+    for index in (0, 1, 2, 79, 80, 158):
+        if index % 2 == 0:
+            q = stations[index // 2]
+        else:
+            q = 0.5 * (stations[index // 2] + stations[index // 2 + 1])
+        edges = seq.mask[index]
+        centre, radius, _ = chebyshev_centre(seq.A[index][edges], seq.bias[index][edges], q)
+        assert np.allclose(seq.centre[index], centre)
+        assert abs(seq.radius[index] - radius) < 1e-9
+        assert (seq.bias[index][edges] - seq.A[index][edges] @ centre).min() >= radius - 1e-9
     print("centre rules ok")
 
-    gt = fixed_count_stations(traj + ORIGIN, 180)
+    gt = window
     margins = gt_margins(gt, seq.centre, seq.A, seq.bias, seq.mask)
     g = gauge_values(gt, seq.centre, seq.A, seq.bias, seq.mask)
     print("gt g:", "min %.4f median %.4f max %.4f" % (g.min(), np.median(g), g.max()))

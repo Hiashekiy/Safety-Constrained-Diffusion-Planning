@@ -1,8 +1,23 @@
-"""Assemble the 180 point-wise convex regions of one trajectory.
+"""Assemble the 160 point-wise convex regions of one trajectory.
 
-Input: the 90 ordered regions returned by the project's Neural-IRIS adapter.
-Output: `A_1, O_1, A_2, O_2, ..., O_89, A_90, A_90` with halfspaces, centres,
+Input: the 80 ordered regions returned by the project's Neural-IRIS adapter.
+Output: `A_1, O_1, A_2, O_2, ..., O_79, A_80, A_80` with halfspaces, centres,
 edge masks and region types, padded to a rectangular batch of arrays.
+
+Gauge centres follow the V1 two-stage Chebyshev rule, for original regions and
+overlaps alike. Stage 1 maximises the inscribed circle radius
+`max r s.t. a_j . c + r <= b_j` (unit normals), stage 2 takes the centre of
+that largest circle closest to the guide point `q`:
+
+* an original region uses its own station as `q`;
+* an overlap uses the midpoint of the two stations it joins.
+
+The guide point is only the tie break of stage 2: it never enters the polygon,
+so every centre keeps the maximum boundary margin `r*` and the offsets
+`b_j - a_j . centre` are never smaller than `r*`. The adapter's own points -
+the predicted ellipse centre and the overlap centroid - are not used as Gauge
+centres. The polygon itself is defined by the halfspaces and is untouched, so
+the safe set does not change; only the reference point of the Gauge map moves.
 """
 
 from __future__ import annotations
@@ -12,6 +27,7 @@ from typing import Any, Dict, List, Optional, Sequence
 
 import numpy as np
 
+from .chebyshev import chebyshev_centre
 from .halfspaces import (
     AREA_EPS,
     GeometryError,
@@ -22,8 +38,8 @@ from .halfspaces import (
     normalise_halfspaces,
 )
 
-REGION_LENGTH = 180
-ORIGINAL_REGION_COUNT = 90
+REGION_LENGTH = 160
+ORIGINAL_REGION_COUNT = 80
 
 
 class RegionValidityError(RuntimeError):
@@ -39,6 +55,7 @@ class Region:
     centre: np.ndarray       # (2,)
     vertices: np.ndarray     # (k, 2)
     kind: str                # "original" | "overlap" | "terminal_copy"
+    radius: float = 0.0      # r* of the Chebyshev centre, 0.0 without the rule
 
     @property
     def area(self) -> float:
@@ -51,14 +68,15 @@ class Region:
 
 @dataclass
 class RegionSequence:
-    """180 padded regions plus the diagnostics of one sample."""
+    """160 padded regions plus the diagnostics of one sample."""
 
     regions: List[Region]
-    A: np.ndarray            # (180, M, 2)
-    bias: np.ndarray         # (180, M)
-    mask: np.ndarray         # (180, M) bool, True for a real edge
-    centre: np.ndarray       # (180, 2)
-    offsets: np.ndarray      # (180, M) d_j, zero where masked out
+    A: np.ndarray            # (160, M, 2)
+    bias: np.ndarray         # (160, M)
+    mask: np.ndarray         # (160, M) bool, True for a real edge
+    centre: np.ndarray       # (160, 2)
+    offsets: np.ndarray      # (160, M) d_j, zero where masked out
+    radius: np.ndarray       # (160,) r*, zero where the Chebyshev rule was not used
     kinds: List[str] = field(default_factory=list)
     diagnostics: Dict[str, Any] = field(default_factory=dict)
     valid: bool = True
@@ -99,6 +117,30 @@ def _overlap_region(left: Region, right: Region, index: int) -> Region:
     if not np.all(offsets > 0.0):
         raise RegionValidityError(f"overlap O_{index} centroid is not strictly inside (min d = {offsets.min():.3e})")
     return Region(A=A, bias=bias, centre=centre, vertices=vertices, kind="overlap")
+
+
+def _with_chebyshev_centre(region: Region, guide_point: np.ndarray,
+                           what: str) -> tuple[Region, bool]:
+    """The same polygon with its two-stage Chebyshev centre as the Gauge centre.
+
+    The polygon is untouched - only the reference point of the Gauge map moves -
+    so the safe set is unchanged. The guide point only breaks the tie of stage 2
+    and may lie outside the polygon; the returned centre always has every
+    offset `b_j - a_j . centre` at least `r*`.
+    """
+    guide_point = np.asarray(guide_point, dtype=np.float64).reshape(2)
+    try:
+        centre, radius, moved = chebyshev_centre(region.A, region.bias, guide_point)
+    except GeometryError as exc:
+        raise RegionValidityError(f"{what}: {exc}") from exc
+    offsets = region.bias - region.A @ centre
+    if not np.all(offsets > 0.0):
+        raise RegionValidityError(
+            f"{what}: Chebyshev centre is not strictly inside (min d = {offsets.min():.3e})"
+        )
+    return (Region(A=region.A, bias=region.bias, centre=centre,
+                   vertices=region.vertices, kind=region.kind, radius=radius),
+            moved)
 
 
 def _covers(region: Region, point: np.ndarray, tol: float = 1e-9) -> bool:
@@ -149,7 +191,15 @@ def build_region_sequence(regions: Sequence[Any], length: int = REGION_LENGTH,
                           stations_m: Optional[np.ndarray] = None,
                           blocked: Optional[np.ndarray] = None,
                           resolution_m: float = 0.1) -> RegionSequence:
-    """Build the padded 180-region sequence from 90 adapter regions.
+    """Build the padded 160-region sequence from 80 adapter regions.
+
+    With `stations_m` (80 guide points in the map frame the adapter works in)
+    every region - original and overlap - gets its two-stage Chebyshev centre,
+    the largest inscribed circle first and the guide point `q` only as the tie
+    break of stage 2: an original region uses its own station, an overlap the
+    midpoint of the two stations it joins. `diagnostics["centre_rule"]` is then
+    `"chebyshev_guide"`. Without `stations_m` the adapter points are kept and
+    `diagnostics["centre_rule"]` is `"adapter"`.
 
     `on_invalid="raise"` (the default) refuses a sample that contains a region
     without a usable interior, which is what the training data build uses.
@@ -167,10 +217,27 @@ def build_region_sequence(regions: Sequence[Any], length: int = REGION_LENGTH,
         raise ValueError(f"unknown on_invalid policy: {on_invalid}")
     if len(regions) != ORIGINAL_REGION_COUNT:
         raise RegionValidityError(f"expected {ORIGINAL_REGION_COUNT} Neural-IRIS regions, got {len(regions)}")
+    stations = None if stations_m is None else np.asarray(stations_m, dtype=np.float64)
+    if stations is not None and len(stations) != ORIGINAL_REGION_COUNT:
+        raise RegionValidityError(
+            f"expected {ORIGINAL_REGION_COUNT} stations, got {len(stations)}"
+        )
+    centre_rule = "adapter" if stations is None else "chebyshev_guide"
+    radii: List[float] = []
+    stage2_moved = 0
+    guide_distances: List[float] = []
 
     def _copy(source: Region, kind: str) -> Region:
         return Region(A=source.A.copy(), bias=source.bias.copy(), centre=source.centre.copy(),
-                      vertices=source.vertices.copy(), kind=kind)
+                      vertices=source.vertices.copy(), kind=kind, radius=source.radius)
+
+    def _centre(region: Region, guide_point: np.ndarray, what: str) -> Region:
+        nonlocal stage2_moved
+        centred, moved = _with_chebyshev_centre(region, guide_point, what)
+        radii.append(centred.radius)
+        stage2_moved += int(moved)
+        guide_distances.append(float(np.linalg.norm(centred.centre - guide_point)))
+        return centred
 
     def _fill(slots: List[Optional[Region]], kinds: str, first_index_of) -> List[Region]:
         """Replace None slots with the nearest valid neighbour; index 0 falls forward."""
@@ -189,7 +256,10 @@ def build_region_sequence(regions: Sequence[Any], length: int = REGION_LENGTH,
     raw: List[Optional[Region]] = []
     for i, region in enumerate(regions):
         try:
-            raw.append(_from_adapter_region(region, "original"))
+            built = _from_adapter_region(region, "original")
+            if stations is not None:
+                built = _centre(built, stations[i], f"original region at station {i}")
+            raw.append(built)
         except RegionValidityError as exc:
             if on_invalid == "raise":
                 raise
@@ -201,7 +271,11 @@ def build_region_sequence(regions: Sequence[Any], length: int = REGION_LENGTH,
     overlaps_raw: List[Optional[Region]] = []
     for i in range(len(originals) - 1):
         try:
-            overlaps_raw.append(_overlap_region(originals[i], originals[i + 1], i + 1))
+            built = _overlap_region(originals[i], originals[i + 1], i + 1)
+            if stations is not None:
+                midpoint = 0.5 * (stations[i] + stations[i + 1])
+                built = _centre(built, midpoint, f"overlap O_{i + 1}")
+            overlaps_raw.append(built)
         except RegionValidityError as exc:
             if on_invalid == "raise":
                 raise
@@ -240,7 +314,7 @@ def build_region_sequence(regions: Sequence[Any], length: int = REGION_LENGTH,
     while len(ordered) < length:
         tail = ordered[-1]
         ordered.append(Region(A=tail.A.copy(), bias=tail.bias.copy(), centre=tail.centre.copy(),
-                              vertices=tail.vertices.copy(), kind="terminal_copy"))
+                              vertices=tail.vertices.copy(), kind="terminal_copy", radius=tail.radius))
     if len(ordered) != length:
         raise RegionValidityError(f"expected {length} regions, got {len(ordered)}")
 
@@ -250,6 +324,7 @@ def build_region_sequence(regions: Sequence[Any], length: int = REGION_LENGTH,
     mask = np.zeros((length, m_max), dtype=bool)
     offsets = np.zeros((length, m_max), dtype=np.float64)
     centre = np.zeros((length, 2), dtype=np.float64)
+    radius = np.zeros(length, dtype=np.float64)
     for i, region in enumerate(ordered):
         m = len(region.A)
         A[i, :m] = region.A
@@ -257,8 +332,15 @@ def build_region_sequence(regions: Sequence[Any], length: int = REGION_LENGTH,
         mask[i, :m] = True
         offsets[i, :m] = region.offsets()
         centre[i] = region.centre
+        radius[i] = region.radius
 
     diagnostics = {
+        "centre_rule": centre_rule,
+        "chebyshev_radius_min": float(np.min(radii)) if radii else None,
+        "chebyshev_radius_median": float(np.median(radii)) if radii else None,
+        "stage2_moved": int(stage2_moved),
+        "guide_distance_median": float(np.median(guide_distances)) if guide_distances else None,
+        "guide_distance_max": float(np.max(guide_distances)) if guide_distances else None,
         "edges_max": int(m_max),
         "failed_regions": failed,
         "unverified_regions": unverified,
@@ -271,6 +353,6 @@ def build_region_sequence(regions: Sequence[Any], length: int = REGION_LENGTH,
     }
     return RegionSequence(
         regions=ordered, A=A, bias=bias, mask=mask, centre=centre,
-        offsets=offsets, kinds=[r.kind for r in ordered], diagnostics=diagnostics,
-        valid=not unverified,
+        offsets=offsets, radius=radius, kinds=[r.kind for r in ordered],
+        diagnostics=diagnostics, valid=not unverified,
     )

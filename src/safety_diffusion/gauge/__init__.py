@@ -11,7 +11,9 @@ from .mapping import (
 )
 from .schedule import (
     CONSTRAINED_LAMBDA,
+    CONSTRAINED_NOISE_SCALE,
     GUIDANCE_STEPS,
+    LATENT_NOISE_SCALE,
     NUM_TIMESTEPS,
     constrained_timesteps,
     diffusion_schedule,
@@ -24,8 +26,10 @@ from .schedule import (
 
 __all__ = [
     "CONSTRAINED_LAMBDA",
+    "CONSTRAINED_NOISE_SCALE",
     "GaugeStats",
     "GUIDANCE_STEPS",
+    "LATENT_NOISE_SCALE",
     "NUM_TIMESTEPS",
     "broadcast_lambda",
     "constrained_timesteps",

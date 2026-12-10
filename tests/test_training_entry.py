@@ -15,7 +15,7 @@ from safety_diffusion.training.noise_step import build_gauge_step
 
 from conftest import FAKE_SCALES, FakeBasePolicy, square_regions
 
-LENGTH = 180
+LENGTH = 160
 
 
 def _policy() -> GaugeDiPPERPolicy:
@@ -58,7 +58,7 @@ def _sample(edges: int) -> GaugePolygonSample:
         kinds=["original"] * LENGTH,
         gt_inside_margin=margin, valid_mask=margin > 0.0,
         sample_valid=bool((margin > 0.0).all()),
-        stations_m=np.zeros((90, 2)), diagnostics={},
+        stations_m=np.zeros((80, 2)), diagnostics={},
     )
 
 
@@ -237,6 +237,41 @@ def test_train_runs_mini_batches_and_saves_a_reloadable_branch(tmp_path, monkeyp
     for name, tensor in trained.state_dict().items():
         if not name.startswith("base."):
             assert torch.allclose(fresh.state_dict()[name], tensor), name
+
+
+def test_train_uses_the_official_optimizer_recipe(tmp_path, monkeypatch):
+    """AdamW, weight decay 1e-6 and a cosine schedule after a warmup."""
+    def _from_checkpoint(cls, checkpoint, device="cpu", side_checkpoint=None, **kwargs):
+        return cls(FakeBasePolicy(), scales=FAKE_SCALES)
+
+    monkeypatch.setattr(GaugeDiPPERPolicy, "from_checkpoint", classmethod(_from_checkpoint))
+
+    summary = train(TrainConfig(checkpoint="unused", output_dir=tmp_path, steps=4, batch_size=2,
+                               learning_rate=1e-4, warmup_steps=2),
+                    samples=[_sample(4), _sample(7)])
+
+    assert summary["optimizer"]["type"] == "AdamW"
+    assert summary["optimizer"]["weight_decay"] == 1e-6
+    assert summary["optimizer"]["warmup_steps"] == 2
+    assert summary["optimizer"]["lr_schedule"] == "cosine_with_warmup"
+    assert summary["optimizer"]["ema"] is False
+
+    rates = [step["learning_rate"] for step in summary["steps"]]
+    assert rates[0] == pytest.approx(0.0)        # first step of the warmup
+    assert rates[1] == pytest.approx(5e-5)       # one step into a two-step warmup
+    assert rates[2] == pytest.approx(1e-4)       # warmup finished, decay not started
+    assert rates[3] < rates[2]                   # cosine decay has begun
+
+
+def test_cosine_warmup_factor_shape():
+    from safety_diffusion.training.train import cosine_warmup_factor
+
+    assert cosine_warmup_factor(0, 500, 1000) == 0.0
+    assert cosine_warmup_factor(250, 500, 1000) == pytest.approx(0.5)
+    assert cosine_warmup_factor(500, 500, 1000) == pytest.approx(1.0)
+    assert cosine_warmup_factor(1000, 500, 1000) == pytest.approx(0.0, abs=1e-12)
+    # a run shorter than the warmup never leaves the ramp
+    assert cosine_warmup_factor(3, 500, 10) == pytest.approx(3 / 500)
 
 
 def test_load_side_branch_rejects_base_and_unknown_parameters(tmp_path):

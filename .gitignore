@@ -7,3 +7,5 @@ results/
 *.npz
 *.png
 !docs/**/*.png
+
+data/data_20230908-113959_10k_maps_100_traj/

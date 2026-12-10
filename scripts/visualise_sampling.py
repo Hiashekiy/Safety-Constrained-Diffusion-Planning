@@ -2,7 +2,7 @@
 
 The pairing table only covers maps 200-249, so any other map id resolves to a
 trajectory the side branch was never trained on. The convex regions are the ones
-the sample itself carries (the GT-guided 180-region sequence `build_gauge_sample`
+the sample itself carries (the GT-guided 160-region sequence `build_gauge_sample`
 produces), which isolates what the trained branch does with a correct geometric
 condition and keeps the guide trajectory out of the picture.
 

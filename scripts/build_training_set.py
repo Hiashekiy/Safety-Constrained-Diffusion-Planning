@@ -1,6 +1,6 @@
 """Build the full training set and report what survives the filters.
 
-For every (map, trajectory) pair of the pairing table this builds the 180-region
+For every (map, trajectory) pair of the pairing table this builds the 160-region
 sample exactly as training does, and reports how many samples survive, why the
 others are rejected, the largest halfspace count and the memory the retained
 samples occupy.
@@ -31,7 +31,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from safety_diffusion.data import InvalidMapPairError, MazeDataset
-from safety_diffusion.data.gauge_dataset import build_gauge_sample, load_sample
+from safety_diffusion.data.gauge_dataset import (TrajectoryTooShortError, build_gauge_sample,
+                                                 load_sample)
 from safety_diffusion.data.sample_cache import (
     read_meta, sample_path, save_cached_sample, write_meta,
 )
@@ -44,9 +45,9 @@ PAIRING_CSV = ROOT / "data" / "traj_map_pairing.csv"
 CACHE_RESET_EVERY = 100
 
 
-def read_pairs(limit: int | None) -> list[tuple[int, int]]:
+def read_pairs(limit: int | None, path: Path = PAIRING_CSV) -> list[tuple[int, int]]:
     pairs: list[tuple[int, int]] = []
-    with PAIRING_CSV.open(encoding="utf-8") as handle:
+    with path.open(encoding="utf-8") as handle:
         for row in csv.DictReader(handle):
             pairs.append((int(row["map_in_name"]), int(row["traj_index"])))
             if limit is not None and len(pairs) >= limit:
@@ -80,13 +81,15 @@ def main() -> int:
                         help="store every accepted sample as an .npz plus cache_meta.json")
     parser.add_argument("--resume", action="store_true",
                         help="reuse the samples and rejections already in --cache-dir")
+    parser.add_argument("--pairs-csv", type=Path, default=PAIRING_CSV,
+                        help="pairing table to read the (map, trajectory) pairs from")
     parser.add_argument("--progress-every", type=int, default=50)
     args = parser.parse_args()
 
     if args.resume and args.cache_dir is None:
         parser.error("--resume needs --cache-dir")
 
-    pairs = read_pairs(args.limit)
+    pairs = read_pairs(args.limit, args.pairs_csv)
     dataset = MazeDataset()
     adapter = NeuralIRISAdapter(crop_m=2.0, patch_size=128, device="cpu")
 
@@ -172,6 +175,11 @@ def main() -> int:
 
         try:
             sample = build_gauge_sample(mid, k, dataset=dataset, adapter=adapter)
+        except TrajectoryTooShortError as exc:
+            reasons["trajectory_too_short"] += 1
+            rejected.append({"mid": mid, "traj": k, "reason": "trajectory_too_short",
+                             "detail": str(exc)})
+            continue
         except InvalidMapPairError as exc:
             reasons["map_pairing"] += 1
             rejected.append({"mid": mid, "traj": k, "reason": "map_pairing", "detail": str(exc)})

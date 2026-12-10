@@ -1,4 +1,4 @@
-"""Reproduce the 90-station Neural-IRIS sampling numbers on the four paired samples."""
+"""Reproduce the 80-station Neural-IRIS sampling numbers on the four paired samples."""
 import sys, time
 from pathlib import Path
 import numpy as np
@@ -8,8 +8,10 @@ root = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(root / "src"))
 from safety_diffusion.sampling import fixed_count_stations, NeuralIRISAdapter
 from safety_diffusion.data import MapResolver
+from safety_diffusion.data.gauge_dataset import trajectory_window
+from safety_diffusion.geometry.regions import ORIGINAL_REGION_COUNT, REGION_LENGTH
 
-DATA = Path(r"D:\ProjectDirectory\Gauge_Diffusion_Convex_Polygon\data\data_20230908-113959_10k_maps_100_traj\data_20230908-113959_10k_maps_100_traj")
+DATA = root / "data" / "data_20230908-113959_10k_maps_100_traj"
 PAIRS = [(0, 0), (4813, 0), (9776, 0), (3372, 0)]
 MAP_OFFSET = 5.0  # adapter indexes the map from (0,0); world coordinates start at -5 m
 
@@ -43,8 +45,8 @@ print("%-20s %8s %9s %5s %10s %10s %5s %8s %11s %6s" % (
 for mid, k in PAIRS:
     map_used, hits_own, _, status = res.resolve(mid, k)
     blocked = res.blocked(map_used)
-    pts = res.traj(mid, k) + MAP_OFFSET
-    st = fixed_count_stations(pts, 90)
+    pts = trajectory_window(res.traj(mid, k), REGION_LENGTH) + MAP_OFFSET
+    st = fixed_count_stations(pts, ORIGINAL_REGION_COUNT)
     t0 = time.time()
     regs = adapter.infer(blocked, st, resolution_m=0.1, batch_size=64)
     ms = 1000 * (time.time() - t0)

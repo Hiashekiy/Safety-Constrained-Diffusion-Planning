@@ -1,7 +1,7 @@
-"""Build the 180-region sequence from a guide trajectory.
+"""Build the 160-region sequence from a guide trajectory.
 
 This is the bridge between the sampler's guide trajectory and the polygon side
-branch: 90 uniform stations, one Neural-IRIS prediction each, then the
+branch: 80 uniform stations, one Neural-IRIS prediction each, then the
 `A, O, A, ..., A` assembly with unit-box halfspaces.
 """
 
@@ -12,7 +12,8 @@ from typing import List, Optional, Tuple
 import numpy as np
 
 from ..geometry.halfspaces import to_unit_box
-from ..geometry.regions import RegionSequence, RegionValidityError, build_region_sequence
+from ..geometry.regions import (ORIGINAL_REGION_COUNT, REGION_LENGTH, RegionSequence,
+                               RegionValidityError, build_region_sequence)
 from .stations import fixed_count_stations
 
 MAP_SIZE_M = 10.0
@@ -63,10 +64,10 @@ def snap_stations_to_free(stations_m: np.ndarray, blocked: np.ndarray, resolutio
 
 
 def regions_from_guide(guide_m: np.ndarray, blocked: np.ndarray, adapter,
-                       stations: int = 90, length: int = 180,
+                       stations: int = ORIGINAL_REGION_COUNT, length: int = REGION_LENGTH,
                        resolution_m: float = RESOLUTION_M,
                        snap: bool = True, on_invalid: str = "raise") -> Tuple[RegionSequence, np.ndarray]:
-    """Return the region sequence in metres plus the 90 station positions in metres.
+    """Return the region sequence in metres plus the 80 station positions in metres.
 
     `guide_m` is the guide trajectory in the dataset world frame (\[-5, 5\] m).
     With `snap=True` stations that land on a wall cell move to the nearest free

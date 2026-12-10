@@ -1,4 +1,4 @@
-"""End-to-end demo: guide trajectory -> 180 regions -> Gauge sampling.
+"""End-to-end demo: guide trajectory -> 160 regions -> Gauge sampling.
 
 Runs the base DiPPeR network for the guidance phase, builds Neural-IRIS regions
 from the resulting guide trajectory, then continues the reverse process in Gauge
@@ -114,7 +114,7 @@ def main() -> int:
     parser.add_argument("--map", type=int, default=0)
     parser.add_argument("--traj", type=int, default=0)
     parser.add_argument("--seed", type=int, default=0)
-    parser.add_argument("--stations", type=int, default=90)
+    parser.add_argument("--stations", type=int, default=80)
     parser.add_argument("--side-checkpoint", type=Path, default=None,
                         help="trained Gauge side branch (gauge_side_branch.pt)")
     parser.add_argument("--out", type=Path, default=ROOT / "outputs" / "gauge_demo")

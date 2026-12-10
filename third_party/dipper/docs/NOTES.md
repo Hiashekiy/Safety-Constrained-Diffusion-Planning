@@ -1,5 +1,9 @@
 # 复现笔记：保真度验证与上游差异
 
+> **2026-12-09 清理**：`src/dipper/planner.py`、`metrics.py`、`viz.py`、`cli.py` 以及依赖它们的 `scripts/` 与 `tests/` 已删除。
+> 它们都是本复现版自己新增的东西（`estimate_path_steps`、`plan_global`、多候选择优、指标与绘图），上游 `RPL-CS-UCL/DiPPER_code_public` 里没有，本工程也不导入它们。
+> 下文凡是提到 `plan` / `plan_global` / `evaluate_path` / `dipper.cli` 的段落都是历史记录，对应代码已不存在。
+
 本文件记录 `dipper/` 与上游 `RPL-CS-UCL/DiPPER_code_public` 的对应关系、可复现的证据，以及上游 ROS 节点里三处会破坏结果的写法。
 所有数字都由本目录代码实测得到，测量脚本在 `dipper/scripts/diagnostics/`，在仓库根目录运行即可（脚本内部把 `dipper/src` 放进 `sys.path`）。
 

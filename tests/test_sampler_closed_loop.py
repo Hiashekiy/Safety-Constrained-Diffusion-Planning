@@ -13,7 +13,7 @@ from safety_diffusion.training.inference import CLIP_SAMPLE_RANGE
 
 from conftest import square_regions
 
-LENGTH = 180
+LENGTH = 160
 STEPS = 100
 SWITCH_T = STEPS - GUIDANCE_STEPS              # t = 80, the last guidance step
 SHIFT = np.array([0.15, 0.1])

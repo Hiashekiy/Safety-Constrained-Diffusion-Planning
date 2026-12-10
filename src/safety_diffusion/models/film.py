@@ -17,11 +17,11 @@ TOKEN_DIM = 128
 
 # name -> (channel count, feature length) at the hook point of the base U-Net
 DEFAULT_FILM_SCALES: Mapping[str, Tuple[int, int]] = {
-    "encoder1": (256, 180),
-    "encoder2": (512, 90),
-    "bottleneck": (1024, 45),
-    "decoder1": (512, 90),
-    "decoder2": (256, 180),
+    "encoder1": (256, 160),
+    "encoder2": (512, 80),
+    "bottleneck": (1024, 40),
+    "decoder1": (512, 80),
+    "decoder2": (256, 160),
 }
 
 

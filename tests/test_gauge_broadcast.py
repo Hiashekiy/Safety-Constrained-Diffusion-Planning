@@ -9,7 +9,7 @@ from safety_diffusion.gauge import broadcast_lambda, forward_map, inverse_map
 
 from conftest import square_regions
 
-B, N = 2, 180
+B, N = 2, 160
 
 
 def _regions(batch: int = B, length: int = N, half_width: float = 0.4):
@@ -60,7 +60,7 @@ def test_per_point_lambda_is_applied_pointwise():
     lam = np.linspace(2.0, 9.0, N)[None, :].repeat(B, axis=0)
     per_point = forward_map(z, centre, A, bias, lam, mask)
     for b in range(B):
-        for i in (0, 57, 179):
+        for i in (0, 57, 159):
             single = forward_map(z[b:b + 1, i:i + 1], centre[b:b + 1, i:i + 1],
                                  A[b:b + 1, i:i + 1], bias[b:b + 1, i:i + 1],
                                  float(lam[b, i]), mask[b:b + 1, i:i + 1])

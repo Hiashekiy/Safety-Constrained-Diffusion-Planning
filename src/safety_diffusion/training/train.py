@@ -8,6 +8,10 @@ explicitly here, and the optimiser only ever receives the Gauge side branch
 (polygon encoder and Polygon-FiLM heads). The Gauge scale is fixed at lambda = 1,
 so there is no scale encoder, no fusion and no lambda_max metadata.
 
+The optimiser follows the official DiPPeR recipe: AdamW at lr 1e-4 with weight
+decay 1e-6, and a cosine learning-rate schedule after 500 warmup steps. EMA is
+not implemented, because the official decay could not be verified.
+
 Samples do not share a halfspace count: Neural-IRIS returns one separating
 halfspace per obstacle boundary pixel, so `M` differs between maps and between
 regions. `collate_samples` therefore pads every sample to the batch maximum with
@@ -30,16 +34,17 @@ from typing import Any, Dict, List, Optional, Sequence
 import numpy as np
 import torch
 
-from ..data.gauge_dataset import GaugePolygonSample, build_gauge_sample
+from ..data.gauge_dataset import (GaugePolygonSample, TrajectoryTooShortError,
+                                  build_gauge_sample)
 from ..data.sample_cache import CachedSamples
 from ..data.traj_map import InvalidMapPairError
 from ..gauge.mapping import MAX_AMPLIFICATION, gauge_values
-from ..gauge.schedule import (CONSTRAINED_LAMBDA, NUM_TIMESTEPS, constrained_timesteps,
+from ..gauge.schedule import (CONSTRAINED_LAMBDA, LATENT_NOISE_SCALE, NUM_TIMESTEPS, constrained_timesteps,
                                 diffusion_schedule, phase_table)
 from ..geometry.regions import RegionValidityError
 from ..models.gauge_policy import GaugeDiPPERPolicy
 from ..sampling.neural_iris_adapter import NeuralIRISError
-from .noise_step import build_gauge_step, noise_mse
+from .noise_step import build_gauge_step, noise_mse, trajectory_smoothness
 
 
 @dataclass
@@ -53,12 +58,17 @@ class TrainConfig:
     epochs: Optional[int] = None
     batch_size: int = 1
     learning_rate: float = 1e-4
+    weight_decay: float = 1e-6
+    warmup_steps: int = 500
     num_timesteps: int = NUM_TIMESTEPS
     device: str = "cpu"
     seed: int = 0
     cache_dir: Optional[str | Path] = None
     log_every: int = 50
     min_margin: float = 1.0 / MAX_AMPLIFICATION
+    smooth_mu: float = 0.0
+    off_label_prob: float = 0.0
+    off_label_min_timestep: int = 40
 
 
 def collate_samples(samples: Sequence[GaugePolygonSample]) -> Dict[str, np.ndarray]:
@@ -116,7 +126,9 @@ def _side_delta(parameters, reference) -> float:
 def train_step(policy: GaugeDiPPERPolicy, optimizer: torch.optim.Optimizer,
                batch: Dict[str, np.ndarray],
                alphas_cumprod: np.ndarray, rng: np.random.Generator,
-               timestep: Optional[np.ndarray] = None, device: str = "cpu") -> Dict[str, Any]:
+               timestep: Optional[np.ndarray] = None, device: str = "cpu",
+               smooth_mu: float = 0.0, off_label_prob: float = 0.0,
+               off_label_min_timestep: int = 40) -> Dict[str, Any]:
     """One optimiser step on the latent noise MSE of the constrained phase.
 
     A timestep that is not supplied is drawn from the constrained phase only:
@@ -127,7 +139,9 @@ def train_step(policy: GaugeDiPPERPolicy, optimizer: torch.optim.Optimizer,
     if timestep is None:
         timestep = rng.choice(constrained_timesteps(), size=size)
     step = build_gauge_step(gt, batch["A"], batch["bias"], batch["centre"], batch["mask"],
-                            timestep, alphas_cumprod, rng=rng, strict=True)
+                            timestep, alphas_cumprod, rng=rng, strict=True,
+                            off_label_prob=off_label_prob,
+                            off_label_min_timestep=off_label_min_timestep)
 
     image = _as_tensor(batch["occupancy"], device).permute(0, 3, 1, 2)
     start = _as_tensor(batch["start"], device)
@@ -144,15 +158,59 @@ def train_step(policy: GaugeDiPPERPolicy, optimizer: torch.optim.Optimizer,
         region_mask=_as_tensor(batch["mask"], device, dtype=torch.bool),
         polygon_gate=_as_tensor(step.polygon_gate, device),
     )
-    loss = noise_mse(prediction, _as_tensor(step.target, device))
+    noise_loss = noise_mse(prediction, _as_tensor(step.target, device))
+    smooth = None
+    if float(smooth_mu) > 0.0:
+        smooth = trajectory_smoothness(
+            prediction,
+            _as_tensor(step.latent, device),
+            step.timestep,
+            _as_tensor(batch["centre"], device),
+            _as_tensor(batch["A"], device),
+            _as_tensor(batch["bias"], device),
+            _as_tensor(batch["mask"], device, dtype=torch.bool),
+            alphas_cumprod,
+        )
+    loss = noise_loss if smooth is None else noise_loss + float(smooth_mu) * smooth
     optimizer.zero_grad(set_to_none=True)
     loss.backward()
     grads = [parameter.grad.detach() for parameter in policy.trainable_parameters()
              if parameter.grad is not None]
     grad_norm = float(torch.sqrt(sum((g ** 2).sum() for g in grads))) if grads else 0.0
+    learning_rate = float(optimizer.param_groups[0]["lr"])
     optimizer.step()
-    return {"loss": float(loss.detach().cpu()), "grad_norm": grad_norm,
+    return {"loss": float(loss.detach().cpu()),
+            "noise_loss": float(noise_loss.detach().cpu()),
+            "smooth_penalty": None if smooth is None else float(smooth.detach().cpu()),
+            "grad_norm": grad_norm,
+            "learning_rate": learning_rate,
             "timestep": step.timestep.tolist(), "diagnostics": step.diagnostics}
+
+
+def build_optimizer(parameters, learning_rate: float, weight_decay: float):
+    """AdamW, the optimiser of the official DiPPeR training recipe."""
+    return torch.optim.AdamW(parameters, lr=float(learning_rate),
+                             weight_decay=float(weight_decay))
+
+
+def cosine_warmup_factor(step: int, warmup_steps: int, total_steps: int) -> float:
+    """Linear warmup, then cosine decay to zero: the official DiPPeR LR schedule.
+
+    `step` is the number of optimiser steps already taken, so the first step runs
+    at `lr / warmup_steps`, exactly like diffusers'
+    `get_cosine_schedule_with_warmup`. A run shorter than the warmup never leaves
+    the warmup ramp.
+    """
+    step = int(step)
+    warmup_steps = int(warmup_steps)
+    total_steps = int(total_steps)
+    if warmup_steps > 0 and step < warmup_steps:
+        return float(step) / float(warmup_steps)
+    if total_steps <= warmup_steps:
+        return 1.0
+    progress = float(step - warmup_steps) / float(total_steps - warmup_steps)
+    progress = min(max(progress, 0.0), 1.0)
+    return 0.5 * (1.0 + math.cos(math.pi * progress))
 
 
 def build_training_samples(pairs: Sequence[tuple[int, int]], dataset=None, adapter=None,
@@ -164,7 +222,7 @@ def build_training_samples(pairs: Sequence[tuple[int, int]], dataset=None, adapt
         try:
             sample = build_gauge_sample(mid, k, dataset=dataset, adapter=adapter, device=device)
         except (InvalidMapPairError, NeuralIRISError, RegionValidityError,
-                FloatingPointError, ValueError) as exc:
+                TrajectoryTooShortError, FloatingPointError, ValueError) as exc:
             rejected.append({"mid": int(mid), "traj": int(k), "reason": repr(exc)})
             continue
         if not sample.sample_valid:
@@ -236,13 +294,17 @@ def train(config: TrainConfig, dataset=None, adapter=None,
     policy.freeze_base()
     policy.train()
     trainable = list(policy.trainable_parameters())
-    optimizer = torch.optim.Adam(trainable, lr=config.learning_rate)
+    optimizer = build_optimizer(trainable, config.learning_rate, config.weight_decay)
     alphas_cumprod = diffusion_schedule(NUM_TIMESTEPS)["alphas_cumprod"]
     base_before = _fingerprint(policy.base)
     side_before = [parameter.detach().clone() for parameter in trainable]
 
     per_epoch = max(1, math.ceil(usable_count / int(config.batch_size)))
     total_steps = int(config.epochs) * per_epoch if config.epochs else int(config.steps)
+    scheduler = torch.optim.lr_scheduler.LambdaLR(
+        optimizer,
+        lambda step: cosine_warmup_factor(step, int(config.warmup_steps), total_steps),
+    )
 
     output_dir = Path(config.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -254,8 +316,22 @@ def train(config: TrainConfig, dataset=None, adapter=None,
     def snapshot(complete: bool) -> Dict[str, Any]:
         base_after = _fingerprint(policy.base)
         return {
+            "optimizer": {
+                "type": type(optimizer).__name__,
+                "learning_rate": float(config.learning_rate),
+                "weight_decay": float(config.weight_decay),
+                "warmup_steps": int(config.warmup_steps),
+                "lr_schedule": "cosine_with_warmup",
+                # EMA is deliberately absent: the official decay could not be
+                # verified, and inventing one would be a new default, not a fix.
+                "ema": False,
+            },
             "schedule": phase_table(),
             "constrained_lambda": CONSTRAINED_LAMBDA,
+            "latent_noise_scale": LATENT_NOISE_SCALE,
+            "smooth_mu": float(config.smooth_mu),
+            "off_label_prob": float(config.off_label_prob),
+            "off_label_min_timestep": int(config.off_label_min_timestep),
             "cache_dir": None if config.cache_dir is None else str(config.cache_dir),
             "epochs_requested": None if config.epochs is None else int(config.epochs),
             "samples": usable_count,
@@ -303,7 +379,11 @@ def train(config: TrainConfig, dataset=None, adapter=None,
             if step_index >= total_steps:
                 break
             batch = collate_samples([source[int(i)] for i in chosen])
-            stats = train_step(policy, optimizer, batch, alphas_cumprod, rng, device=device)
+            stats = train_step(policy, optimizer, batch, alphas_cumprod, rng, device=device,
+                               smooth_mu=float(config.smooth_mu),
+                               off_label_prob=float(config.off_label_prob),
+                               off_label_min_timestep=int(config.off_label_min_timestep))
+            scheduler.step()
             stats["step"] = step_index
             stats["epoch"] = epoch
             stats["batch"] = [int(i) for i in chosen]

@@ -13,10 +13,8 @@ import numpy as np
 from .traj_map import DEFAULT_WINDOW, MapResolver
 
 RESOLUTION_M = 0.1
-DEFAULT_DATA_DIR = Path(
-    "D:/ProjectDirectory/Gauge_Diffusion_Convex_Polygon/data/"
-    "data_20230908-113959_10k_maps_100_traj/data_20230908-113959_10k_maps_100_traj"
-)
+DEFAULT_DATA_DIR = (Path(__file__).resolve().parents[3]
+                    / "data" / "data_20230908-113959_10k_maps_100_traj")
 DEFAULT_PAIRING_CSV = Path(__file__).resolve().parents[3] / "data" / "traj_map_pairing.csv"
 
 

@@ -1,7 +1,7 @@
 """Formal training run of the Gauge side branch.
 
     & $py scripts\train_gauge.py --limit 16 --steps 20 --batch-size 4
-    & $py scripts\train_gauge.py --cache-dir outputs\sample_cache --device cuda --epochs 100
+    & $py scripts\train_gauge.py --cache-dir outputs\sample_cache_160c --device cuda --epochs 100
 
 Without `--cache-dir` the samples are built on the fly from the pairing table.
 With it the samples are read lazily from disk, one mini-batch at a time.
@@ -51,6 +51,11 @@ def main() -> int:
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--device", type=str, default="cpu")
     parser.add_argument("--log-every", type=int, default=50)
+    parser.add_argument("--smooth-mu", type=float, default=0.0,
+                        help="weight of the decoded second-difference penalty")
+    parser.add_argument("--off-label-prob", type=float, default=0.0,
+                        help="fraction of steps trained from a displaced latent")
+    parser.add_argument("--off-label-min-timestep", type=int, default=40)
     parser.add_argument("--out", type=Path, default=ROOT / "outputs" / "gauge_train_small")
     args = parser.parse_args()
 
@@ -59,7 +64,10 @@ def main() -> int:
                          steps=args.steps, epochs=args.epochs,
                          batch_size=args.batch_size, learning_rate=args.lr,
                          device=args.device, seed=args.seed,
-                         cache_dir=args.cache_dir, log_every=args.log_every)
+                         cache_dir=args.cache_dir, log_every=args.log_every,
+                         smooth_mu=args.smooth_mu,
+                         off_label_prob=args.off_label_prob,
+                         off_label_min_timestep=args.off_label_min_timestep)
 
     if args.cache_dir is not None:
         summary = train(config)
@@ -74,6 +82,10 @@ def main() -> int:
     print("schedule %s" % json.dumps(summary["schedule"]))
     print("loss first/last %.6f / %.6f"
           % (summary["steps"][0]["loss"], summary["steps"][-1]["loss"]))
+    if summary["smooth_mu"] > 0.0:
+        smooths = [s["smooth_penalty"] for s in summary["steps"][:50]]
+        print("smooth mu %.3f, penalty first 50 mean %.6f"
+              % (summary["smooth_mu"], sum(smooths) / len(smooths)))
     print("grad norm first/last %.6f / %.6f"
           % (summary["steps"][0]["grad_norm"], summary["steps"][-1]["grad_norm"]))
     print("side branch moved %.6f (L2)" % summary["side_param_delta_l2"])

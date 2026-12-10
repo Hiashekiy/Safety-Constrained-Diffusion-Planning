@@ -1,6 +1,6 @@
 """Disk cache of built training samples.
 
-Building one sample costs a Neural-IRIS pass over 90 stations, so a full pass
+Building one sample costs a Neural-IRIS pass over 80 stations, so a full pass
 over the pairing table takes about 48 minutes. The cache stores every accepted
 sample as one uncompressed `.npz`, plus a `cache_meta.json` describing the
 build, so training reads only the samples of the current mini-batch instead of

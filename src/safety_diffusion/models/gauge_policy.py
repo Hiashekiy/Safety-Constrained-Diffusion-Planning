@@ -20,6 +20,7 @@ from typing import Dict, Mapping, Optional, Tuple
 import torch
 from torch import nn
 
+from ..gauge.schedule import LATENT_NOISE_SCALE
 from .film import DEFAULT_FILM_SCALES, PolygonFiLM
 from .polygon_encoder import PolygonEncoder
 
@@ -119,7 +120,7 @@ class GaugeDiPPERPolicy(nn.Module):
                 side: bool = True) -> torch.Tensor:
         """Predict the latent noise, optionally modulated by the polygon side branch.
 
-        Either pass `polygon_features` (B, 180, 128) or the region tensors. With
+        Either pass `polygon_features` (B, 160, 128) or the region tensors. With
         `side=False` the polygon branch is skipped completely and the plain base
         network is called, which is the baseline DiPPeR path.
         """
@@ -175,6 +176,7 @@ class GaugeDiPPERPolicy(nn.Module):
             "state_dict": {name: tensor.detach().cpu()
                            for name, tensor in self.state_dict().items()
                            if not name.startswith("base.")},
+            "latent_noise_scale": LATENT_NOISE_SCALE,
         }
         torch.save(payload, str(path))
         return Path(path)
@@ -196,6 +198,14 @@ class GaugeDiPPERPolicy(nn.Module):
             raise ValueError(f"{checkpoint} does not contain a state dict")
         if any(name.startswith("base.") for name in state):
             raise ValueError(f"{checkpoint} contains base.* parameters; it is not a side-branch file")
+        trained_scale = float(payload.get("latent_noise_scale", 1.0)) if isinstance(payload, dict) and \
+            "state_dict" in payload else 1.0
+        if abs(trained_scale - LATENT_NOISE_SCALE) > 1e-9:
+            raise ValueError(
+                f"side-branch checkpoint {checkpoint} was trained with latent_noise_scale="
+                f"{trained_scale:g}, but the code now diffuses with {LATENT_NOISE_SCALE:g}; "
+                "retrain the side branch"
+            )
 
         expected = {name for name in self.state_dict() if not name.startswith("base.")}
         missing = sorted(expected - set(state))

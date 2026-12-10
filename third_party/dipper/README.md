@@ -1,5 +1,9 @@
 # DiPPeR 复现（纯 Python 推理）
 
+> **2026-12-09 清理**：`src/dipper/planner.py`、`metrics.py`、`viz.py`、`cli.py` 以及依赖它们的 `scripts/` 与 `tests/` 已删除。
+> 它们都是本复现版自己新增的东西（`estimate_path_steps`、`plan_global`、多候选择优、指标与绘图），上游 `RPL-CS-UCL/DiPPER_code_public` 里没有，本工程也不导入它们。
+> 下文凡是提到 `plan` / `plan_global` / `evaluate_path` / `dipper.cli` 的段落都是历史记录，对应代码已不存在。
+
 DiPPeR 是 ICRA 2024 的扩散式 2D 路径规划器：ResNet-18 编码占据地图，FiLM 条件化的 1D U-Net 在 DDPM 下采样一条从起点到终点的轨迹。
 上游仓库 `RPL-CS-UCL/DiPPER_code_public` 把这套模型包在 ROS 里，训练与推理混在一起。
 本子项目只做推理复现：加载官方发布的权重，输入一张占据地图和起终点，输出一条路径，给出量化指标，全程不依赖 ROS。
@@ -10,9 +14,9 @@ DiPPeR 是 ICRA 2024 的扩散式 2D 路径规划器：ResNet-18 编码占据地
 dipper/
   assets/            samples/ 为官方训练集同分布成对样例（maze_occu_{1831,2086,2540,3603,6763}.png 与对应轨迹）；另保留上游遗留演示文件 maze_0.png、maze_occu_0.png、maze_0_traj_*.npy（见 NOTES 第 7 节）
   models/            权重放这里（不进版本库）
-  src/dipper/        实现：nets / schedule / checkpoint / preprocess / planner / metrics / viz / cli
-  scripts/           下载、权重自检、demo、benchmark
-  tests/             pytest，48 个用例
+  src/dipper/        实现：nets / schedule / checkpoint / preprocess
+  scripts/           只保留仍可运行的配对/诊断脚本（依赖已删模块的脚本已移除）
+  tests/             pytest（planner / metrics 相关用例已随模块删除）
   docs/NOTES.md      保真度证据、问题排查与修复说明
 ```
 

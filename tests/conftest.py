@@ -17,11 +17,11 @@ if str(ROOT / "src") not in sys.path:
 from safety_diffusion.models import GaugeDiPPERPolicy  # noqa: E402
 
 FAKE_SCALES = {
-    "encoder1": (4, 180),
-    "encoder2": (8, 180),
-    "bottleneck": (16, 180),
-    "decoder1": (8, 180),
-    "decoder2": (2, 180),
+    "encoder1": (4, 160),
+    "encoder2": (8, 160),
+    "bottleneck": (16, 160),
+    "decoder1": (8, 160),
+    "decoder2": (2, 160),
 }
 
 

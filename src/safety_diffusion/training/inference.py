@@ -33,9 +33,10 @@ import numpy as np
 import torch
 
 from ..gauge.mapping import GaugeStats, forward_map, inverse_map
-from ..gauge.schedule import CONSTRAINED_LAMBDA, GUIDANCE_STEPS, NUM_TIMESTEPS
+from ..gauge.schedule import (CONSTRAINED_LAMBDA, CONSTRAINED_NOISE_SCALE, GUIDANCE_STEPS,
+                              LATENT_NOISE_SCALE, NUM_TIMESTEPS)
 
-TRAJECTORY_LENGTH = 180
+TRAJECTORY_LENGTH = 160
 SAMPLING_MODES = ("gauge", "baseline")
 CLIP_SAMPLE_RANGE = 1.0
 """`DDPMSchedule.clip_sample_range` of the original DiPPeR scheduler.
@@ -92,7 +93,12 @@ class GaugeSampler:
                  betas: Optional[np.ndarray] = None,
                  num_timesteps: int = NUM_TIMESTEPS, device: str = "cpu",
                  clip_latent: Optional[float] = None,
-                 on_inverse_failure: str = "raise"):
+                 on_inverse_failure: str = "raise",
+                 constrained_noise_scale: float = CONSTRAINED_NOISE_SCALE):
+        if float(constrained_noise_scale) < 0.0:
+            raise ValueError(
+                f"constrained_noise_scale must be non-negative, got {constrained_noise_scale}"
+            )
         if on_inverse_failure not in ("raise", "mark"):
             raise ValueError(f"unknown on_inverse_failure policy: {on_inverse_failure!r}")
         if int(num_timesteps) != NUM_TIMESTEPS:
@@ -105,6 +111,7 @@ class GaugeSampler:
         self.num_timesteps = int(num_timesteps)
         self.clip_latent = clip_latent
         self.on_inverse_failure = on_inverse_failure
+        self.constrained_noise_scale = float(constrained_noise_scale)
         if alphas_cumprod is None:
             from ..gauge.schedule import diffusion_schedule
 
@@ -151,7 +158,8 @@ class GaugeSampler:
 
     def _ddpm_step(self, latent: np.ndarray, eps: np.ndarray, t: int,
                    rng: np.random.Generator,
-                   clip_x0: Optional[float] = None) -> np.ndarray:
+                   clip_x0: Optional[float] = None,
+                   noise_scale: float = 1.0) -> np.ndarray:
         """One DDPM posterior step: z_{t-1} from z_t and the predicted noise.
 
         At `t = 0` the posterior has no variance and the step returns the clean
@@ -165,9 +173,9 @@ class GaugeSampler:
         x0 = self._x0_from_eps(latent, eps, t, clip=clip_x0)
         mean = (np.sqrt(alpha_bar_prev) * beta / (1.0 - alpha_bar)) * x0             + (np.sqrt(alpha_t) * (1.0 - alpha_bar_prev) / (1.0 - alpha_bar)) * latent
         variance = beta * (1.0 - alpha_bar_prev) / (1.0 - alpha_bar)
-        if t == 0 or variance <= 0.0:
+        if t == 0 or variance <= 0.0 or noise_scale <= 0.0:
             return mean
-        return mean + np.sqrt(variance) * rng.standard_normal(size=latent.shape)
+        return mean + noise_scale * np.sqrt(variance) * rng.standard_normal(size=latent.shape)
 
     @staticmethod
     def _clamp_physical(array: np.ndarray, start: np.ndarray, goal: np.ndarray) -> np.ndarray:
@@ -312,10 +320,25 @@ class GaugeSampler:
                                       for r in regions_np)
                     endpoint_latents = self._prepare_endpoints(
                         log, t, n, start_np, goal_np, regions_np, failed)
-                    entry["stage"] = "guide"
                 # every step is applied, including the last one: the original DiPPeR
                 # loop steps at t = 0 as well and returns that posterior mean
                 z = self._ddpm_step(z, eps_np, t, rng, clip_x0=CLIP_SAMPLE_RANGE)
+                if at_switch:
+                    # the guidance phase hands over an almost clean trajectory, but the
+                    # reverse step at t - 1 assumes the noise level of the schedule; the
+                    # clean estimate is re-noised to that level, otherwise the first
+                    # posterior mean divides the clean latent by sqrt(alpha[t - 1]) and
+                    # the trajectory blows up before the constrained phase even starts
+                    centre_switch = regions_np[2]
+                    u0_switch = (x0_hat - centre_switch) / LATENT_NOISE_SCALE
+                    alpha_next = self._alpha(max(t - 1, 0))
+                    z = (np.sqrt(alpha_next) * u0_switch
+                         + np.sqrt(1.0 - alpha_next) * rng.standard_normal(u0_switch.shape))
+                    endpoint_latents = (
+                        (endpoint_latents[0] - centre_switch[:, 0]) / LATENT_NOISE_SCALE,
+                        (endpoint_latents[1] - centre_switch[:, -1]) / LATENT_NOISE_SCALE,
+                    )
+                    entry["stage"] = "guide"
                 log.record(entry)
                 continue
 
@@ -325,11 +348,14 @@ class GaugeSampler:
             z = np.array(z, dtype=np.float64, copy=True)
             z[live, 0, :] = z_start[live]
             z[live, -1, :] = z_goal[live]
-            entry["latent_abs_max"] = float(np.abs(z).max())
+            # the guard reads the physical latent so the log stays comparable
+            # with the guidance phase
+            entry["latent_abs_max"] = float(np.abs(centre + LATENT_NOISE_SCALE * z).max())
 
             # the Gauge map only builds the network input; the latent itself is
-            # advanced by the DDPM posterior
-            x_t = forward_map(z, centre, A, bias, CONSTRAINED_LAMBDA, mask)
+            # advanced by the DDPM posterior, in region-relative units
+            x_t = forward_map(centre + LATENT_NOISE_SCALE * z, centre, A, bias,
+                              CONSTRAINED_LAMBDA, mask)
             eps = self._policy_noise(self._tensor(x_t), t, obs_cond, regions_t, 1.0, side=True)
             eps_np = eps.cpu().numpy().astype(np.float64)
             if record_steps:
@@ -339,12 +365,13 @@ class GaugeSampler:
                     "t": int(t), "n": int(n), "stage": "gauge",
                     "lambda": float(CONSTRAINED_LAMBDA), "gate": 1.0,
                     "x0_hat": self._clamp_physical(
-                        forward_map(self._x0_from_eps(z, eps_np, t), centre, A, bias,
-                                    CONSTRAINED_LAMBDA, mask),
+                        forward_map(centre + LATENT_NOISE_SCALE * self._x0_from_eps(z, eps_np, t),
+                                    centre, A, bias, CONSTRAINED_LAMBDA, mask),
                         start_np, goal_np),
                 })
             entry.update({"stage": "gauge", "lambda": float(CONSTRAINED_LAMBDA), "gate": 1.0})
-            z = self._ddpm_step(z, eps_np, t, rng)
+            z = self._ddpm_step(z, eps_np, t, rng,
+                                noise_scale=self.constrained_noise_scale)
             log.record(entry)
 
         # final decode: the clean latent is mapped into the regions exactly once
@@ -356,7 +383,8 @@ class GaugeSampler:
                 z_final[live, 0, :] = endpoint_latents[0][live]
                 z_final[live, -1, :] = endpoint_latents[1][live]
             trajectory = self._clamp_physical(
-                forward_map(z_final, centre, A, bias, CONSTRAINED_LAMBDA, mask),
+                forward_map(centre + LATENT_NOISE_SCALE * z_final, centre, A, bias,
+                            CONSTRAINED_LAMBDA, mask),
                 start_np, goal_np)
         else:
             trajectory = self._clamp_physical(z, start_np, goal_np)

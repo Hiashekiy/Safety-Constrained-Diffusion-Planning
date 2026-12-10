@@ -32,7 +32,7 @@ def _square(centre: np.ndarray, half: float = 0.3) -> SimpleNamespace:
     return SimpleNamespace(A=NORMALS.copy(), bias=bias, centre=centre, vertices=vertices)
 
 
-def _stations(spacing: float, count: int = 90) -> np.ndarray:
+def _stations(spacing: float, count: int = 80) -> np.ndarray:
     return np.stack([5.0 + spacing * np.arange(count), np.full(count, 5.0)], axis=1)
 
 

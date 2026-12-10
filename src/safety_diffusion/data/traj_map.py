@@ -17,7 +17,7 @@ RES = 0.1
 DEFAULT_WINDOW = 3
 DEFAULT_MAP_SIZE = 100
 BLOCKED_COST = 50.0
-"""Cost threshold separating free from blocked cells (dipper.metrics.OCCUPIED_COST)."""
+"""Cost threshold separating free from blocked cells (cost >= 50 counts as a wall)."""
 
 
 def _dipper_preprocess():

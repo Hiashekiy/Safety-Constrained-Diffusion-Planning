@@ -93,7 +93,30 @@ sample rejected: the guide trajectory produced no usable safe regions
 - 配对状态为 `unresolved` 或 `map_used` 上仍有撞墙点的样本，在 `build_gauge_sample` 中抛 `InvalidMapPairError`，不会进入训练集；`wall_hits` 现在把地图外的点直接计为碰撞，不再裁剪到边界。
 - 逆映射把非有限输入（NaN）纳入无效判定，`broadcast_lambda` 要求 $\lambda>0$ 或 $+\infty$。
 
-## 4. 复现命令
+## 4. 中心规则：V1 两阶段 Chebyshev
+
+V7 文档写的是「不通过 Chebyshev Center 或最大面积内接椭圆重新计算中心，原始区域沿用预测椭圆中心、交集使用面积质心」。当前实现按 V1 的两阶段 Chebyshev 方案执行，原始区域与交集统一适用：
+
+1. 第一阶段求最大内接圆：$\max_{c_i,r_i} r_i$ s.t. $a_{ij}^{\top}c_i+r_i\le b_{ij}$（法向量已归一化），得 $r_i^*$；
+2. 第二阶段在 $C_i^*=\{c:a_{ij}^{\top}c+r_i^*\le b_{ij}\}$ 中取 $c_i=\arg\min_{c\in C_i^*}\|c-q_i\|_2^2$，$q_i$ 为对应引导轨迹点：原始区域用自身站点，交集用相邻两站点中点。
+
+实现位置 `geometry/chebyshev.py`：两个阶段都用枚举精确求解，不依赖迭代求解器。第一阶段的最优点是 $(c_x,c_y,r)$ 可行多面体的顶点（三个约束同时紧），枚举三元组即可；第二阶段是 $q_i$ 到凸集 $C_i^*$ 的投影，候选只有 $q_i$ 本身（若在 $C_i^*$ 内）、$q_i$ 在各约束直线上的投影、以及约束直线的两两交点。中心只由多边形几何决定，引导点只在圆心不唯一时消除任意性；多边形本身不变，因此安全集不变，且每个中心的边界距离 $d_{ij}=b_{ij}-a_{ij}^{\top}c_i$ 都不小于 $r_i^*$。最大内接圆半径 $\le 0$（空多边形或退化多边形）时显式拒绝该区域。
+
+`RegionSequence` 新增 `radius` 数组（每个区域的 $r_i^*$，未启用该规则时为 $0$），`diagnostics` 新增 `chebyshev_radius_min`、`chebyshev_radius_median`、`stage2_moved`、`guide_distance_median`、`guide_distance_max`，`centre_rule` 取 `"chebyshev_guide"` 或 `"adapter"`。
+
+在现有 3252 条缓存样本上只替换中心点（多边形、标签、训练配置都不变）实测：
+
+| 指标 | 旧规则（椭圆中心 / 交集质心） | 两阶段 Chebyshev |
+|---|---|---|
+| 中心序列抖动均值 | $0.081\ \mathrm{m}$ | $0.232\ \mathrm{m}$ |
+| 中心抖动变大的样本 | — | $3252/3252$ |
+| 单点放大上限均值 / 中位 | $5.85$ / $2.09$ | $5.59$ / $2.15$ |
+| GT 的 $g$ 最大值均值 | $0.557$ | $0.578$ |
+| $\lambda=1$ 下逆映射失效样本 | $1$ | $3$ |
+
+第二阶段在这些样本上几乎不生效：$517{,}068$ 个区域中只有 $6$ 个被第二阶段移动，$3247$ 条样本的最大内接圆圆心处处唯一。求解开销约 $110\ \mu\mathrm{s}$/区域。
+
+## 5. 复现命令
 
 ```powershell
 $py = "E:\CondaEnvData\envs\GGMPC\python.exe"
