@@ -15,9 +15,8 @@ from pathlib import Path
 from typing import List, Optional, Sequence
 
 import numpy as np
-from scipy.spatial import ConvexHull, HalfspaceIntersection
 
-from ..geometry.halfspaces import AREA_EPS
+from ..geometry.halfspaces import AREA_EPS, ordered_ring
 
 def _find_dir(*names: str) -> Path:
     for parent in Path(__file__).resolve().parents:
@@ -176,17 +175,38 @@ class NeuralIRISAdapter:
     # -- helpers ---------------------------------------------------------
     @staticmethod
     def _vertices(A: np.ndarray, bias: np.ndarray, interior: np.ndarray) -> Optional[np.ndarray]:
-        if len(A) < 3:
+        """Vertices of {x : Ax <= bias} from the pairwise line intersections.
+
+        Every vertex of a convex polygon is the intersection of two edge lines,
+        so the pairs are solved in one numpy call and filtered by feasibility.
+        A Neural-IRIS region has 6 to 8 halfspaces, which makes this exact and
+        about twenty times cheaper than a qhull round trip per region; the 80
+        regions of one sample are built on every request.
+        """
+        del interior  # kept for signature compatibility with the qhull version
+        A = np.asarray(A, dtype=np.float64)
+        bias = np.asarray(bias, dtype=np.float64).reshape(-1)
+        m = len(A)
+        if m < 3:
             return None
-        try:
-            halfspaces = np.hstack([A, -bias.reshape(-1, 1)])
-            hs = HalfspaceIntersection(halfspaces, interior)
-            if len(hs.intersections) < 3:
-                return None
-            hull = ConvexHull(hs.intersections)
-            return np.asarray(hs.intersections[hull.vertices], dtype=np.float64)
-        except Exception:
+        left, right = np.triu_indices(m, 1)
+        a1, a2 = A[left], A[right]
+        determinant = a1[:, 0] * a2[:, 1] - a1[:, 1] * a2[:, 0]
+        usable = np.abs(determinant) > 1e-12
+        if not usable.any():
             return None
+        a1, a2 = a1[usable], a2[usable]
+        b1, b2 = bias[left][usable], bias[right][usable]
+        det = determinant[usable]
+        x = (b1 * a2[:, 1] - b2 * a1[:, 1]) / det
+        y = (a1[:, 0] * b2 - a2[:, 0] * b1) / det
+        candidates = np.stack([x, y], axis=1)
+        tolerance = 1e-9 * max(1.0, float(np.max(np.abs(bias))))
+        feasible = np.all(candidates @ A.T <= bias + tolerance, axis=1)
+        points = candidates[feasible]
+        if len(points) < 3:
+            return None
+        return ordered_ring(points)
 
     @staticmethod
     def _axes_from_matrix(P_px: np.ndarray, scale: float):

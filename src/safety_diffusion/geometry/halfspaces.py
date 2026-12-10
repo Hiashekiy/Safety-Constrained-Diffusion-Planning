@@ -29,16 +29,46 @@ def normalise_halfspaces(A: np.ndarray, bias: np.ndarray) -> Tuple[np.ndarray, n
     return A[keep] / norms[keep, None], bias[keep] / norms[keep]
 
 
+def ordered_ring(vertices: np.ndarray) -> np.ndarray:
+    """A convex polygon's vertices in counter-clockwise boundary order.
+
+    Sorting by angle around the centroid is exact for the convex inputs this
+    module sees (obstacle-free regions and their intersections), and it avoids a
+    qhull round trip that costs about a millisecond per polygon.
+    """
+    points = np.asarray(vertices, dtype=np.float64)
+    centre = points.mean(axis=0)
+    angle = np.arctan2(points[:, 1] - centre[1], points[:, 0] - centre[0])
+    order = np.argsort(angle, kind="stable")
+    points = points[order]
+    keep = [0]
+    for i in range(1, len(points)):
+        if np.linalg.norm(points[i] - points[keep[-1]]) > 1e-12:
+            keep.append(i)
+    points = points[keep]
+    if len(points) > 2 and np.linalg.norm(points[-1] - points[0]) <= 1e-12:
+        points = points[:-1]
+    return points
+
+
 def halfspaces_from_vertices(vertices: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
     """Outward unit normals and offsets of a convex polygon's edges."""
     vertices = np.asarray(vertices, dtype=np.float64)
     if len(vertices) < 3:
         raise GeometryError(f"need at least 3 vertices, got {len(vertices)}")
-    hull = ConvexHull(vertices)
-    # ConvexHull equations: A x + b <= 0, normals already normalised
-    A = np.asarray(hull.equations[:, :-1], dtype=np.float64)
-    bias = -np.asarray(hull.equations[:, -1], dtype=np.float64)
-    return normalise_halfspaces(A, bias)
+    ring = ordered_ring(vertices)
+    if len(ring) < 3:
+        raise GeometryError("the vertex set collapses to a point or a segment")
+    edges = np.roll(ring, -1, axis=0) - ring
+    lengths = np.linalg.norm(edges, axis=1)
+    keep = lengths > 1e-12
+    if keep.sum() < 3:
+        raise GeometryError("the vertex set has fewer than 3 distinct edges")
+    # Counter-clockwise traversal keeps the interior on the left, so the outward
+    # normal of the edge (dx, dy) is (dy, -dx) / |edge|.
+    normals = np.stack([edges[keep, 1], -edges[keep, 0]], axis=1) / lengths[keep, None]
+    offsets = np.einsum("ij,ij->i", normals, ring[keep])
+    return normalise_halfspaces(normals, offsets)
 
 
 def vertices_from_halfspaces(A: np.ndarray, bias: np.ndarray, interior: np.ndarray) -> np.ndarray:
