@@ -8,11 +8,12 @@ diffusion, recording the decoded clean estimate at every step.
     & $py scripts\panel_server.py --device cuda
     & $py scripts\panel_server.py --dump outputs\panel\payload_example.json
 
-JSON contract (frozen; the front end in scripts/panel/ reads it):
+JSON contract (the front end in scripts/panel/ reads it):
 
 GET /api/health
     {"ready": bool, "device": str, "error": str|null, "switch_t": int,
-     "num_timesteps": int, "guidance_steps": int, "map_size_m": float,
+     "num_timesteps": int, "guidance_steps": int, "constrained_steps": int,
+     "constrained_timesteps": [int], "model": str, "map_size_m": float,
      "resolution_m": float}
 
 GET /api/map?mid=233
@@ -24,10 +25,10 @@ GET /api/traj?mid=233&k=14
     {"mid": int, "k": int, "start_unit": [x, y], "goal_unit": [x, y]}
 
 POST /api/sample  body {"mid": int, "start_unit": [x, y], "goal_unit": [x, y],
-                        "seed": int|null,
-                        "centre_rule": "chebyshev_guide"|"centroid",  # 区域中心规则，默认 centroid
-                        "constrained_steps": 1..80|null}  # 约束阶段步数，少于此数用 DDIM
-    200 {"map": int, "seed": int, "centre_rule": str, "constrained_steps": int|null,
+                        "seed": int|null, "model": "accelerated"|"standard",
+                        "centre_rule": "chebyshev_guide"|"centroid"}  # 默认为 chebyshev_guide
+    200 {"map": int, "seed": int, "centre_rule": str,
+         "guidance_steps": int, "constrained_steps": int, "constrained_timesteps": [int],
          "elapsed_s": float,
          "start_m": [x, y], "goal_m": [x, y],
          "frames": [{"t": int, "n": int, "stage": "guidance"|"gauge",
@@ -79,8 +80,7 @@ from safety_diffusion.data import MazeDataset
 from safety_diffusion.data.gauge_dataset import trajectory_window
 from safety_diffusion.data.traj_map import wall_hits
 from safety_diffusion.gauge import diffusion_schedule, gauge_values
-from safety_diffusion.gauge.schedule import (GUIDANCE_STEPS, NUM_TIMESTEPS,
-                                             phase_table)
+from safety_diffusion.gauge.schedule import GUIDANCE_STEPS, NUM_TIMESTEPS
 from safety_diffusion.models import GaugeDiPPERPolicy
 from safety_diffusion.sampling.neural_iris_adapter import NeuralIRISAdapter
 from safety_diffusion.sampling.regions import (regions_from_guide_detailed,
@@ -91,7 +91,14 @@ from safety_diffusion.sampling.safe_guide import (inflate_occupancy,
 from safety_diffusion.training import GaugeSampler
 
 CHECKPOINT = ROOT / "third_party/dipper/models/model_logg_epoch_5_batch_71999.pth"
+DISTILLED_CHECKPOINT = ROOT / "outputs/constrained_low_noise_schedule_expanded/full_state.pt"
 SIDE_CHECKPOINT = ROOT / "outputs/gauge_train_160c_s0p1/gauge_side_branch.pt"
+DEFAULT_MODEL = "accelerated"
+MODEL_PRESETS = {
+    "accelerated": ("加速版", 2, (79, 55, 32, 16, 8, 4, 2, 0)),
+    "standard": ("标准版", GUIDANCE_STEPS, tuple(range(NUM_TIMESTEPS - GUIDANCE_STEPS - 1, -1, -1))),
+}
+DEFAULT_CENTRE_RULE = "chebyshev_guide"
 PANEL_DIR = Path(__file__).resolve().parent / "panel"
 RESOLUTION_M = 0.1
 MAP_SIZE_M = 10.0
@@ -101,6 +108,14 @@ STATIC_FILES = {"/": ("index.html", "text/html; charset=utf-8"),
                 "/index.html": ("index.html", "text/html; charset=utf-8"),
                 "/panel.js": ("panel.js", "application/javascript; charset=utf-8"),
                 "/panel.css": ("panel.css", "text/css; charset=utf-8")}
+
+
+def model_config(model: str) -> Dict[str, Any]:
+    if model not in MODEL_PRESETS:
+        raise ValueError(f"unknown panel model: {model!r}")
+    label, guide_calls, timesteps = MODEL_PRESETS[model]
+    return {"model": model, "model_label": label, "guidance_steps": guide_calls,
+            "constrained_steps": len(timesteps), "constrained_timesteps": list(timesteps)}
 
 
 def to_metres(points_unit: np.ndarray) -> np.ndarray:
@@ -142,32 +157,41 @@ class PanelCore:
         self.stations = int(stations)
         self.dataset: Optional[MazeDataset] = None
         self.adapter: Optional[NeuralIRISAdapter] = None
-        self.sampler: Optional[GaugeSampler] = None
+        self.samplers: Dict[str, GaugeSampler] = {}
         self.ready = False
         self.error: Optional[str] = None
         self._run_lock = threading.Lock()
 
     def load(self) -> None:
         try:
+            torch.set_num_threads(2)
             self.dataset = MazeDataset()
-            # Neural-IRIS on the same device as the policy: its 80-station forward
-            # pass costs 0.26 s on the CPU and 0.02 s on the GPU, and the GPU is
-            # idle anyway while the regions are built.
-            self.adapter = NeuralIRISAdapter(crop_m=2.0, patch_size=128, device=self.device)
-            policy = GaugeDiPPERPolicy.from_checkpoint(CHECKPOINT, device=self.device)
-            policy.eval()
-            policy.load_side_branch(SIDE_CHECKPOINT)
-            policy.to(self.device)
+            # Match the evaluated search and region construction.
+            self.adapter = NeuralIRISAdapter(crop_m=2.0, patch_size=128, device="cpu")
             self._alphas = diffusion_schedule()["alphas_cumprod"]
-            self.sampler = GaugeSampler(
-                policy, alphas_cumprod=self._alphas,
-                device=self.device, on_inverse_failure="mark",
-                use_cuda_graph=(self.device == "cuda"))
+            self._sampler_for(DEFAULT_MODEL)
             self.ready = True
             print("model ready on %s" % self.device, flush=True)
         except Exception as exc:  # keep the server alive so the page can show it
             self.error = "%s: %s" % (type(exc).__name__, exc)
             traceback.print_exc()
+
+    def _sampler_for(self, model: str) -> GaugeSampler:
+        if model not in self.samplers:
+            config = model_config(model)
+            policy = GaugeDiPPERPolicy.from_checkpoint(CHECKPOINT, device=self.device)
+            if model == "accelerated":
+                state = torch.load(DISTILLED_CHECKPOINT, map_location="cpu", weights_only=True)
+                policy.load_state_dict(state, strict=True)
+            else:
+                policy.load_side_branch(SIDE_CHECKPOINT)
+            policy.to(self.device).eval()
+            self.samplers[model] = GaugeSampler(
+                policy, alphas_cumprod=self._alphas, device=self.device,
+                on_inverse_failure="mark", guidance_steps=config["guidance_steps"],
+                constrained_steps=config["constrained_steps"],
+                constrained_timesteps=config["constrained_timesteps"])
+        return self.samplers[model]
 
     # -- read-only endpoints -------------------------------------------------
     def map_payload(self, mid: int) -> Dict[str, Any]:
@@ -199,9 +223,8 @@ class PanelCore:
 
     # -- the sample ----------------------------------------------------------
     def sample(self, mid: int, start_unit, goal_unit, seed: Optional[int],
-               centre_rule: str = "centroid",
-               constrained_steps: Optional[int] = None,
-               guidance_steps: Optional[int] = None) -> Dict[str, Any]:
+               centre_rule: str = DEFAULT_CENTRE_RULE,
+               model: str = DEFAULT_MODEL) -> Dict[str, Any]:
         if not self.ready:
             raise RuntimeError("the model is still loading")
         if centre_rule not in ("chebyshev_guide", "centroid"):
@@ -239,9 +262,8 @@ class PanelCore:
                           "info": info, "regions": (A, bias, centre, mask)})
             return A[None], bias[None], centre[None], mask[None]
 
-        sampler = self._sampler_for(constrained_steps, guidance_steps)
-
         with self._run_lock:
+            sampler = self._sampler_for(model)
             started = time.perf_counter()
             result = sampler.sample(image=image, start=start, goal=goal,
                                          region_provider=provider, seed=seed,
@@ -250,24 +272,7 @@ class PanelCore:
 
         warnings.extend(self._region_warnings(trace, start_unit, goal_unit, result))
         return self._payload(mid, seed, start_unit, goal_unit, result, trace, elapsed, warnings,
-                             centre_rule, sampler.constrained_steps,
-                             len(sampler.timesteps) - sampler.constrained_steps)
-
-    def _sampler_for(self, constrained_steps: Optional[int],
-                    guidance_steps: Optional[int] = None):
-        """The sampler for this request: its plan is picked per call.
-
-        A sampler only carries the schedule arrays, so building one per
-        request is cheaper than rebuilding the whole panel state.
-        """
-        if (constrained_steps is None or int(constrained_steps) == self.sampler.constrained_steps) \
-                and (guidance_steps is None):
-            return self.sampler
-        return GaugeSampler(self.sampler.policy, alphas_cumprod=self._alphas,
-                            device=self.device, on_inverse_failure="mark",
-                            use_cuda_graph=self.sampler.use_cuda_graph,
-                            constrained_steps=None if constrained_steps is None else int(constrained_steps),
-                            guidance_steps=None if guidance_steps is None else int(guidance_steps))
+                             centre_rule, model)
 
     @staticmethod
     def _is_free(blocked: np.ndarray, point_m: np.ndarray) -> bool:
@@ -312,9 +317,7 @@ class PanelCore:
     # -- payload -------------------------------------------------------------
     def _payload(self, mid: int, seed: Optional[int], start_unit, goal_unit,
                  result, trace, elapsed: float, warnings: List[str],
-                 centre_rule: str = "centroid",
-                 constrained_steps: Optional[int] = None,
-                 guidance_steps: Optional[int] = None) -> Dict[str, Any]:
+                 centre_rule: str, model: str) -> Dict[str, Any]:
         seq = trace["seq"]
         regions_ready = seq is not None
         frames = []
@@ -322,7 +325,7 @@ class PanelCore:
             points = to_metres(np.asarray(entry["x0_hat"][0], dtype=np.float64))
             state = to_metres(np.asarray(entry["x_t"][0], dtype=np.float64))
             lam = entry["lambda"]
-            alpha = float(self.sampler.alphas_cumprod[int(entry["t"])])
+            alpha = float(self._alphas[int(entry["t"])])
             frames.append({
                 "t": int(entry["t"]), "n": int(entry["n"]),
                 "noise_level": round(float(np.sqrt(max(0.0, 1.0 - alpha))), 6),
@@ -356,8 +359,7 @@ class PanelCore:
         return jsonable({
             "map": int(mid), "seed": None if seed is None else int(seed),
             "centre_rule": centre_rule,
-            "constrained_steps": None if constrained_steps is None else int(constrained_steps),
-            "guidance_steps": None if guidance_steps is None else int(guidance_steps),
+            **model_config(model),
             "elapsed_s": round(float(elapsed), 2),
             "start_m": to_metres(start_unit), "goal_m": to_metres(goal_unit),
             "frames": frames,
@@ -430,7 +432,8 @@ class PanelHandler(BaseHTTPRequestHandler):
                                  "error": self.core.error,
                                  "switch_t": SWITCH_T,
                                  "num_timesteps": NUM_TIMESTEPS,
-                                 "guidance_steps": GUIDANCE_STEPS,
+                                 **model_config(DEFAULT_MODEL),
+                                 "models": [model_config(key) for key in MODEL_PRESETS],
                                  "map_size_m": MAP_SIZE_M,
                                  "resolution_m": RESOLUTION_M})
                 return
@@ -463,14 +466,15 @@ class PanelHandler(BaseHTTPRequestHandler):
             length = int(self.headers.get("Content-Length", "0"))
             body = json.loads(self.rfile.read(length) or b"{}")
             seed = body.get("seed")
-            steps = body.get("constrained_steps")
-            gsteps = body.get("guidance_steps")
+            model = str(body.get("model", DEFAULT_MODEL))
+            config = model_config(model)
+            for field in ("guidance_steps", "constrained_steps"):
+                if body.get(field) is not None and body[field] != config[field]:
+                    raise ValueError("step counts are fixed by the selected model; reload the page")
             payload = self.core.sample(int(body["mid"]), body["start_unit"],
                                        body["goal_unit"],
                                        None if seed is None else int(seed),
-                                       str(body.get("centre_rule", "centroid")),
-                                       None if steps is None else int(steps),
-                                       None if gsteps is None else int(gsteps))
+                                       str(body.get("centre_rule", DEFAULT_CENTRE_RULE)), model)
             self._json(200, payload)
         except (KeyError, ValueError, TypeError) as exc:
             self._json(400, {"error": str(exc)})
@@ -535,7 +539,7 @@ def main() -> int:
     parser.add_argument("--traj", type=int, default=14)
     parser.add_argument("--seed", type=int, default=0)
     args = parser.parse_args()
-    print(json.dumps(phase_table(), indent=2), flush=True)
+    print(f"Panel default: {DEFAULT_MODEL}", flush=True)
     return dump(args) if args.dump else serve(args)
 
 

@@ -56,29 +56,19 @@
     <div class="card">
       <h2>生成</h2>
       <div class="row">
+        <label for="sel-model">模型</label>
+        <select id="sel-model" disabled>
+          <option value="accelerated">加速版 · 2+8</option>
+        </select>
+      </div>
+      <div class="row">
         <label for="sel-centre">区域中心</label>
         <select id="sel-centre">
-          <option value="chebyshev_guide">Chebyshev（训练口径）</option>
-          <option value="centroid" selected>面积质心（默认，更快更平滑）</option>
+          <option value="chebyshev_guide" selected>Chebyshev（训练和评测口径）</option>
+          <option value="centroid">面积质心（对照）</option>
         </select>
       </div>
-      <div class="row">
-        <label for="sel-gsteps">引导步数</label>
-        <select id="sel-gsteps">
-          <option value="20" selected>20 步（DDPM，标准）</option>
-          <option value="10">10 步（DDIM）</option>
-          <option value="6">6 步（DDIM）</option>
-        </select>
-      </div>
-      <div class="row">
-        <label for="sel-steps">约束步数</label>
-        <select id="sel-steps">
-          <option value="80" selected>80 步（DDPM，最平滑）</option>
-          <option value="40">40 步（DDIM）</option>
-          <option value="20">20 步（DDIM）</option>
-          <option value="10">10 步（DDIM，最快）</option>
-        </select>
-      </div>
+      <p id="model-config" class="hint">采样配置加载中…</p>
       <button id="generate" class="primary" type="button" disabled>生成扩散路径</button>
     </div>
 

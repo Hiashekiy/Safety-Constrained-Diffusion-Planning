@@ -27,7 +27,7 @@ Two modes are available and they never mix:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
@@ -141,7 +141,8 @@ class GaugeSampler:
                  constrained_steps: Optional[int] = None,
                  guidance_steps: Optional[int] = None,
                  use_cuda_graph: bool = False,
-                 graph_min_steps: int = 40):
+                 graph_min_steps: int = 40,
+                 constrained_timesteps: Optional[Sequence[int]] = None):
         if float(constrained_noise_scale) < 0.0:
             raise ValueError(
                 f"constrained_noise_scale must be non-negative, got {constrained_noise_scale}"
@@ -166,6 +167,17 @@ class GaugeSampler:
         self._graphs: Dict[bool, _GraphRunner] = {}
         self._gate: Optional[torch.Tensor] = None
         self.timesteps = self._timestep_plan(guidance_steps, constrained_steps)
+        if constrained_timesteps is not None:
+            custom = list(constrained_timesteps)
+            switch = self.num_timesteps - GUIDANCE_STEPS
+            if (not 2 <= len(custom) <= switch
+                    or any(not isinstance(t, (int, np.integer)) for t in custom)
+                    or custom[0] != switch - 1 or custom[-1] != 0
+                    or any(a <= b for a, b in zip(custom, custom[1:]))):
+                raise ValueError(f"constrained_timesteps must strictly descend from {switch - 1} to 0")
+            if constrained_steps is not None and len(custom) != constrained_steps:
+                raise ValueError("constrained_steps must match the explicit constrained timetable")
+            self.timesteps = [t for t in self.timesteps if t >= switch] + [int(t) for t in custom]
         self.constrained_steps = sum(1 for t in self.timesteps
                                      if t < self.num_timesteps - GUIDANCE_STEPS)
         if alphas_cumprod is None:
@@ -573,6 +585,7 @@ class GaugeSampler:
                 # back into the latent, so it is skipped when nobody looks at it
                 trajectory_steps.append({
                     "t": int(t), "n": int(n), "stage": "gauge",
+                    **({"initial_latent": z.copy()} if t == switch_t - 1 else {}),
                     "lambda": float(CONSTRAINED_LAMBDA), "gate": 1.0,
                     "x_t": x_t.copy(),
                     "x0_hat": self._clamp_physical(

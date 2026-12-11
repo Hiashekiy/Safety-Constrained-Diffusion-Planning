@@ -352,6 +352,13 @@ async function getJson(url) {
   return body;
 }
 
+function updateModelConfig() {
+  var model = state.models.find(function (item) { return item.model === el.selModel.value; });
+  el.modelConfig.textContent = model
+    ? model.guidance_steps + " 步引导 + " + model.constrained_steps + " 步约束"
+    : "";
+}
+
 function pollHealth() {
   if (state.healthTimer) clearTimeout(state.healthTimer);
   state.healthTimer = null;
@@ -363,6 +370,17 @@ function pollHealth() {
       } else if (h.ready) {
         state.ready = true;
         setStatus("就绪 (" + h.device + ")", "dot-ok");
+        state.models = h.models;
+        el.selModel.replaceChildren();
+        state.models.forEach(function (model) {
+          var option = document.createElement("option");
+          option.value = model.model;
+          option.textContent = model.model_label + " · " + model.guidance_steps + "+" + model.constrained_steps;
+          el.selModel.appendChild(option);
+        });
+        el.selModel.value = h.model;
+        el.selModel.disabled = false;
+        updateModelConfig();
         if (!state.map) loadMap();
         return;
       } else {
@@ -487,9 +505,8 @@ async function generate() {
         start_unit: unitFromMetres(state.start_m),
         goal_unit: unitFromMetres(state.goal_m),
         seed: null,
-        centre_rule: el.selCentre.value,
-        constrained_steps: parseInt(el.selSteps.value, 10) || 80,
-        guidance_steps: parseInt(el.selGSteps.value, 10) || 20
+        model: el.selModel.value,
+        centre_rule: el.selCentre.value
       })
     });
     var data = await res.json().catch(function () { return null; });
@@ -701,8 +718,8 @@ function initPanel() {
   el.loadTraj = document.getElementById("load-traj");
   el.generate = document.getElementById("generate");
   el.selCentre = document.getElementById("sel-centre");
-  el.selSteps = document.getElementById("sel-steps");
-  el.selGSteps = document.getElementById("sel-gsteps");
+  el.modelConfig = document.getElementById("model-config");
+  el.selModel = document.getElementById("sel-model");
   el.statusText = document.getElementById("status-text");
   el.statusDot = document.getElementById("status-dot");
   el.statusNote = document.getElementById("status-note");
@@ -739,17 +756,13 @@ function initPanel() {
   });
   el.selEvery.addEventListener("change", draw);
   el.selZoom.addEventListener("change", function () { draw(); updateFrameInfo(); });
+  el.selModel.addEventListener("change", function () {
+    updateModelConfig();
+    setNote("模型已切换，重新生成后生效");
+  });
   el.selCentre.addEventListener("change", function () {
     setNote("区域中心规则已改为" + (el.selCentre.value === "centroid" ? "面积质心" : "Chebyshev") +
             "，重新生成后生效");
-  });
-  el.selSteps.addEventListener("change", function () {
-    var n = parseInt(el.selSteps.value, 10);
-    setNote(n >= 80 ? "约束阶段恢复 80 步 DDPM" : "约束阶段改为 " + n + " 步 DDIM，更粗糙但更快，重新生成后生效");
-  });
-  el.selGSteps.addEventListener("change", function () {
-    var n = parseInt(el.selGSteps.value, 10);
-    setNote(n >= 20 ? "引导阶段恢复 20 步 DDPM" : "引导阶段改为 " + n + " 步 DDIM，重新生成后生效");
   });
   document.addEventListener("keydown", onKeyDown);
   window.addEventListener("resize", resizeCanvas);
