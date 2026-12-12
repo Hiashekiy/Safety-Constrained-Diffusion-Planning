@@ -1,0 +1,523 @@
+"""Offline closed-loop validation for the ``mpcc`` controller.
+
+The runner drives the controller with a fixed set of synthetic paths,
+corridors and command schedules.  It never touches the training stack and it
+does not reuse the solver's predicted states: the returned velocity setpoint
+is applied to an independent first-order velocity-loop simulator.
+
+Usage (repository root, ``src`` on ``PYTHONPATH``)::
+
+    set PYTHONPATH=%CD%\\src
+    python -m scripts.validate_mpcc_offline --suite all --seed 42
+
+The script prints one table row per scenario and writes the full record to
+``--out`` (JSON).  A non-zero exit code means at least one hard check failed.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import sys
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
+
+_ROOT = Path(__file__).resolve().parents[1]
+if str(_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(_ROOT / "src"))
+
+from mpcc.controller import MPCCController  # noqa: E402
+from mpcc.path import Polyline  # noqa: E402
+from mpcc.types import (  # noqa: E402
+    Command,
+    ControllerConfig,
+    ControllerState,
+    Corridor,
+    MPCCRequest,
+    Reason,
+    Region,
+)
+
+# ---------------------------------------------------------------------------
+# independent simulator
+# ---------------------------------------------------------------------------
+
+
+class VelocityLoopSim:
+    """First-order velocity loop with optional one-step input delay.
+
+    The controller's returned velocity setpoint is the input; the simulated
+    velocity relaxes towards it with time constant ``tau`` and the position is
+    integrated with the *actual* velocity, never with a prediction.
+    """
+
+    def __init__(self, position, velocity=None, yaw: float = 0.0, tau: float = 0.10, delay: int = 0) -> None:
+        self.position = np.array(position, dtype=float)
+        self.velocity = np.zeros(2) if velocity is None else np.array(velocity, dtype=float)
+        self.yaw = float(yaw)
+        self.tau = float(tau)
+        self.delay = max(0, int(delay))
+        self.queue: List[np.ndarray] = [np.zeros(2) for _ in range(self.delay)]
+
+    def state(self) -> ControllerState:
+        return ControllerState(
+            position=self.position.copy(),
+            velocity=self.velocity.copy(),
+            yaw=float(self.yaw),
+        )
+
+    def advance(self, setpoint, dt: float) -> np.ndarray:
+        u = np.array(setpoint, dtype=float)[0:2]
+        if self.delay:
+            self.queue.append(u)
+            u = self.queue.pop(0)
+        alpha = math.exp(-dt / self.tau)
+        self.velocity = alpha * self.velocity + (1.0 - alpha) * u
+        self.position = self.position + self.velocity * dt
+        speed = float(np.linalg.norm(self.velocity))
+        if speed > 1e-3:
+            self.yaw = math.atan2(self.velocity[1], self.velocity[0])
+        return self.velocity.copy()
+
+
+# ---------------------------------------------------------------------------
+# geometry helpers
+# ---------------------------------------------------------------------------
+
+
+def _arc_points(waypoints: Sequence[Sequence[float]], step: float = 0.25) -> np.ndarray:
+    """Splits a polyline into points spaced at most ``step`` apart."""
+    pts = np.asarray(waypoints, dtype=float)
+    out = [pts[0]]
+    for a, b in zip(pts[:-1], pts[1:]):
+        length = float(np.linalg.norm(b - a))
+        count = max(1, int(math.ceil(length / step)))
+        for i in range(1, count + 1):
+            out.append(a + (b - a) * (i / count))
+    return np.asarray(out)
+
+
+def _corridor(
+    points: np.ndarray,
+    half_width: float = 0.5,
+    margin: float = 0.1,
+) -> Corridor:
+    path = Polyline(points)
+    length = float(path.length)
+    # Stations every 0.5 m: an interval of 0.2 m (the reference step at
+    # walking speed) then always fits inside one convex square region.
+    stations = max(2, int(math.ceil(length / 0.5)) + 1)
+    arc = np.linspace(0.0, length, stations)
+    half = float(half_width)
+    squares = np.array([[1.0, 0.0], [0.0, 1.0], [-1.0, 0.0], [0.0, -1.0]])
+    regions = []
+    for station in arc:
+        point, _, _ = path.pose(float(station))
+        x, y = float(point[0]), float(point[1])
+        bias = np.array([x + half, y + half, half - x, half - y])
+        regions.append(Region(A=squares, bias=bias))
+    return Corridor(arc_length=arc, regions=regions, margin_m=float(margin))
+
+
+def _trimmed(points: np.ndarray, s0: float) -> np.ndarray:
+    """Returns the path from arc length ``s0`` onwards, resampled at 0.1 m."""
+    dense = _arc_points(points, 0.1)
+    path = Polyline(dense)
+    s = np.linspace(0.0, path.length, len(dense))
+    keep = dense[s > s0 + 1e-9]
+    head = path.pose(min(s0, path.length))[0]
+    return np.vstack([head[None, :], keep])
+
+
+def _straight(length: float) -> np.ndarray:
+    return _arc_points([(0.0, 0.0), (length, 0.0)])
+
+
+def _s_curve() -> np.ndarray:
+    pts = [(0.0, 0.0), (3.0, 1.2), (6.0, -1.2), (9.0, 1.2), (12.0, 0.0)]
+    return _arc_points(pts)
+
+
+def _l_shape() -> np.ndarray:
+    return _arc_points([(0.0, 0.0), (6.0, 0.0), (6.0, 6.0)])
+
+
+def _hairpin() -> np.ndarray:
+    return _arc_points([(0.0, 0.0), (8.0, 0.0), (8.6, 0.0), (8.6, 1.2), (0.0, 1.2)])
+
+
+# ---------------------------------------------------------------------------
+# scenarios
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class Event:
+    """Command switch at ``step`` (0-based)."""
+
+    step: int
+    command: Command
+    points: Optional[np.ndarray] = None
+    corridor: Optional[Corridor] = None
+
+
+@dataclass
+class Scenario:
+    name: str
+    start: Tuple[float, float]
+    velocity: Tuple[float, float]
+    initial_points: Optional[np.ndarray]
+    half_width: float = 0.5
+    margin: float = 0.1
+    goal: Optional[Sequence[float]] = None
+    events: List[Event] = field(default_factory=list)
+    max_steps: int = 240
+    tau: float = 0.10
+    delay: int = 0
+    expect_finish: bool = True
+    expect_reason: Optional[str] = None
+    mismatch: bool = False
+    note: str = ""
+
+
+def _build_scenarios() -> List[Scenario]:
+    scenarios: List[Scenario] = []
+    straight = _straight(20.0)
+    goal = (20.0, 0.0)
+
+    scenarios.append(Scenario("no_path_hold", (0.0, 0.0), (0.0, 0.0), None, max_steps=12, expect_finish=False, note="hover without a path"))
+    scenarios.append(Scenario("static_start", (0.0, 0.0), (0.0, 0.0), straight, goal=goal))
+    scenarios.append(Scenario("short_straight", (0.0, 0.0), (0.0, 0.0), _straight(5.0), goal=(5.0, 0.0)))
+    scenarios.append(Scenario("long_straight", (0.0, 0.0), (0.0, 0.0), _straight(40.0), goal=(40.0, 0.0)))
+    scenarios.append(Scenario("s_curve", (0.0, 0.0), (0.0, 0.0), _s_curve(), goal=(12.0, 0.0), max_steps=360))
+    scenarios.append(Scenario("right_angle", (0.0, 0.0), (0.0, 0.0), _l_shape(), goal=(6.0, 6.0), max_steps=300))
+    scenarios.append(Scenario("hairpin", (0.0, 0.0), (0.0, 0.0), _hairpin(), goal=(0.0, 1.2), max_steps=420))
+    scenarios.append(Scenario("overlapping_corridor", (0.0, 0.0), (0.0, 0.0), _straight(15.0), half_width=3.0, goal=(15.0, 0.0), note="adjacent interval regions overlap"))
+
+    # ---- handovers --------------------------------------------------------
+    # At step 20 (about 1.4-1.6 m travelled) the controller receives a new
+    # path.  The new corridor must contain the current position.
+    x_now = 1.5
+
+    same_start = np.array([x_now, 0.0])
+    same = np.vstack([same_start[None, :], _arc_points([(x_now, 0.0), (x_now + 20.0, 0.0)])])
+    sc = Scenario("handover_same_direction", (0.0, 0.0), (0.0, 0.0), straight, goal=goal, max_steps=260)
+    sc.events.append(Event(20, Command.UPDATE, points=same, corridor=_corridor(same, 1.5)))
+    sc.note = "same direction, full width handover"
+    scenarios.append(sc)
+
+    turn90 = np.vstack([same_start[None, :], _arc_points([(x_now, 0.0), (x_now, 10.0)])])
+    sc = Scenario("handover_90deg", (0.0, 0.0), (0.0, 0.0), straight, goal=goal, max_steps=260)
+    sc.events.append(Event(20, Command.UPDATE, points=turn90, corridor=_corridor(turn90, 1.0)))
+    sc.note = "90 degree turn, wide corridor"
+    scenarios.append(sc)
+
+    back = np.vstack([same_start[None, :], _arc_points([(x_now, 0.0), (x_now - 10.0, 0.0)])])
+    sc = Scenario("handover_180deg_wide", (0.0, 0.0), (0.0, 0.0), straight, goal=goal, max_steps=200)
+    sc.events.append(Event(20, Command.UPDATE, points=back, corridor=_corridor(back, 2.0)))
+    sc.expect_finish = False
+    sc.note = "180 degree turn into a wide corridor"
+    scenarios.append(sc)
+
+    sc = Scenario("handover_180deg_narrow", (0.0, 0.0), (0.0, 0.0), straight, goal=goal, max_steps=200)
+    sc.events.append(Event(20, Command.UPDATE, points=back, corridor=_corridor(back, 0.3)))
+    sc.expect_finish = False
+    sc.note = "180 degree turn into a narrow corridor"
+    scenarios.append(sc)
+
+    # old path flown for 7 cycles before the new one arrives
+    old = _straight(10.0)
+    sc = Scenario("handover_after_7_cycles", (0.0, 0.0), (0.0, 0.0), old, goal=tuple(old[-1]), max_steps=260)
+    theta = math.radians(45.0)
+    rot = np.array([[math.cos(theta), -math.sin(theta)], [math.sin(theta), math.cos(theta)]])
+    diag = _arc_points([(0.0, 0.0), (10.0, 0.0)]) @ rot.T
+    sc.events.append(Event(7, Command.UPDATE, points=diag, corridor=_corridor(diag, 1.0)))
+    sc.note = "stale start must not reset progress to zero"
+    scenarios.append(sc)
+
+    # new region does not contain the current position
+    sc = Scenario("new_region_rejected", (0.0, 0.0), (0.0, 0.0), straight, goal=goal, max_steps=200)
+    far = _arc_points([(30.0, 10.0), (40.0, 10.0)])
+    sc.events.append(Event(20, Command.UPDATE, points=far, corridor=_corridor(far, 0.5)))
+    sc.expect_finish = False
+    sc.expect_reason = str(Reason.OUTSIDE_NEW_CORRIDOR)
+    sc.note = "outside_new_corridor must be reported, old plan kept"
+    scenarios.append(sc)
+
+    sc = Scenario("no_intersection", (0.0, 0.0), (0.0, 0.0), straight, goal=goal, max_steps=80)
+    bad = _arc_points([(0.0, 5.0), (10.0, 5.0)])
+    sc.events.append(Event(10, Command.UPDATE, points=bad, corridor=_corridor(bad, 0.2)))
+    sc.expect_finish = False
+    sc.expect_reason = str(Reason.NO_CORRIDOR_CHAIN)
+    sc.note = "disjoint corridor"
+    scenarios.append(sc)
+
+    # ---- command handling --------------------------------------------------
+    sc = Scenario("repeated_update", (0.0, 0.0), (0.0, 0.0), straight, goal=goal, max_steps=160)
+    sc.events.append(Event(5, Command.UPDATE, points=_trimmed(straight, 0.0), corridor=_corridor(straight, 0.5)))
+    sc.events.append(Event(6, Command.UPDATE, points=_trimmed(straight, 0.0), corridor=_corridor(straight, 0.5)))
+    sc.note = "duplicate digests may be deduplicated, not re-initialised"
+    scenarios.append(sc)
+
+    sc = Scenario("hover_while_moving", (0.0, 0.0), (0.0, 0.0), straight, goal=goal, max_steps=240)
+    sc.events.append(Event(60, Command.HOVER))
+    sc.events.append(Event(64, Command.UPDATE, points=_trimmed(straight, 2.0), corridor=_corridor(_trimmed(straight, 2.0), 1.0)))
+    sc.events.append(Event(65, Command.CONTINUE))
+    sc.note = "brake, hold, then resume from re-projection"
+    scenarios.append(sc)
+
+    sc = Scenario("persistent_hover", (0.0, 0.0), (0.0, 0.0), straight, goal=goal, max_steps=160)
+    sc.events.append(Event(40, Command.HOVER))
+    for step in (44, 48, 52, 56):
+        sc.events.append(Event(step, Command.HOVER))
+    sc.expect_finish = False
+    sc.note = "anchor must stay fixed, no pull-back to the brake origin"
+    scenarios.append(sc)
+
+    sc = Scenario("continue_resume", (0.0, 0.0), (0.0, 0.0), straight, goal=goal, max_steps=260)
+    sc.events.append(Event(50, Command.HOVER))
+    sc.events.append(Event(56, Command.UPDATE, points=_trimmed(straight, 2.0), corridor=_corridor(_trimmed(straight, 2.0), 1.0)))
+    sc.events.append(Event(57, Command.CONTINUE))
+    sc.note = "continue resumes after hover"
+    scenarios.append(sc)
+
+    # ---- goal handling ------------------------------------------------------
+    scenarios.append(Scenario("fast_through_goal", (0.0, 0.0), (0.0, 0.0), _arc_points([(0.0, 0.0), (9.0, 0.0)]), goal=(9.0, 0.0), max_steps=200))
+
+    far_goal = _arc_points([(0.0, 0.0), (30.0, 0.0)])
+    sc = Scenario("handover_near_goal", (0.0, 0.0), (0.0, 0.0), far_goal, goal=(30.0, 0.0), max_steps=300)
+    repl = np.vstack([[5.0, 2.0], _arc_points([(5.0, 2.0), (8.0, 4.0)])])
+    sc.events.append(Event(120, Command.UPDATE, points=repl, corridor=_corridor(repl, 1.0)))
+    sc.expect_finish = False
+    sc.note = "new plan near the goal must not inherit the old finished flag"
+    scenarios.append(sc)
+
+    # ---- velocity-loop mismatch, reported separately -----------------------
+    for scale, delay in ((0.7, 0), (1.3, 0), (1.0, 1)):
+        sc = Scenario(
+            f"mismatch_tau_{scale:.1f}_delay_{delay}",
+            (0.0, 0.0),
+            (0.0, 0.0),
+            _straight(30.0),
+            goal=(30.0, 0.0),
+            tau=0.10 * scale,
+            delay=delay,
+            max_steps=360,
+            mismatch=True,
+        )
+        scenarios.append(sc)
+
+    return scenarios
+
+
+# ---------------------------------------------------------------------------
+# runner
+# ---------------------------------------------------------------------------
+
+
+def _percentile(values: Sequence[float], q: float) -> float:
+    return float(np.percentile(np.asarray(values, dtype=float), q)) if values else math.nan
+
+
+def run_scenario(sc: Scenario, cfg: ControllerConfig, seed: int) -> Dict:
+    rng = np.random.default_rng(seed)  # reserved for future stochastic cases
+    del rng
+    ctrl = MPCCController(cfg)
+    sim = VelocityLoopSim(position=(sc.start[0], sc.start[1]), velocity=sc.velocity, tau=sc.tau, delay=sc.delay)
+    events = sorted(sc.events, key=lambda e: e.step)
+    path_ref: Optional[Polyline] = None
+    reasons: Dict[str, int] = {}
+    solve_ms: List[float] = []
+    step_ms: List[float] = []
+    jumps: List[float] = []
+    margins: List[float] = []
+    lateral: List[float] = []
+    prev_velocity = sim.velocity.copy()
+    finished_at: Optional[int] = None
+    timeouts = 0
+    fallbacks = 0
+    dropped_corridors = 0
+
+    command = Command.HOVER if sc.initial_points is None else Command.UPDATE
+    pending: Optional[Tuple[np.ndarray, Corridor, int]] = None
+    if sc.initial_points is not None:
+        pending = (
+            sc.initial_points,
+            _corridor(sc.initial_points, sc.half_width, sc.margin),
+            0,
+        )
+        path_ref = Polyline(sc.initial_points)
+
+    steps_run = 0
+    for step in range(sc.max_steps):
+        steps_run = step + 1
+        for event in [e for e in events if e.step == step]:
+            if event.command == Command.UPDATE:
+                pts = event.points if event.points is not None else sc.initial_points
+                corr = event.corridor
+                if corr is None:
+                    corr = _corridor(pts, sc.half_width, sc.margin)
+                pending = (pts, corr, event.step)
+                command = Command.UPDATE
+                path_ref = Polyline(pts)
+            elif event.command == Command.HOVER:
+                command = Command.HOVER
+                pending = None
+            elif event.command == Command.CONTINUE:
+                command = Command.CONTINUE
+
+        request = None
+        if command == Command.UPDATE and pending is None:
+            command = Command.CONTINUE
+        if pending is not None:
+            pts, corr, cid = pending
+            request = MPCCRequest(trajectory=pts, corridor=corr, trajectory_id=cid, config=cfg)
+            pending = None
+
+        state = sim.state()
+        started = time.perf_counter()
+        result = ctrl.sync(command, state, request)
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+        debug = result.debug
+        solve_ms.append(0.0 if debug is None or debug.solve_ms is None else float(debug.solve_ms))
+        step_ms.append(elapsed_ms)
+        reason = str(result.reason)
+        reasons[reason] = reasons.get(reason, 0) + 1
+        if reason == str(Reason.TIMEOUT):
+            timeouts += 1
+        if debug is not None and debug.fallback not in (None, "", "none", "hover", "goal"):
+            fallbacks += 1
+        if debug is not None and debug.reason in (str(Reason.OUTSIDE_NEW_CORRIDOR), str(Reason.NO_CORRIDOR_CHAIN), str(Reason.INVALID_PLAN)):
+            dropped_corridors += 1
+        if debug is not None and debug.min_corridor_margin is not None:
+            margins.append(float(debug.min_corridor_margin))
+
+        velocity = np.asarray(result.velocity, dtype=float).reshape(-1)[0:2]
+        jumps.append(float(np.linalg.norm(velocity - prev_velocity)))
+        prev_velocity = velocity
+
+        if path_ref is not None:
+            projection = path_ref.project(sim.position, hint=0.0, ahead=path_ref.length, back=path_ref.length)
+            if not projection.ambiguous:
+                lateral.append(float(projection.distance))
+
+        sim.advance(velocity, cfg.dt)
+        if result.finished and command != Command.HOVER and finished_at is None:
+            finished_at = step
+        if finished_at is not None and step >= finished_at + int(round(2.0 / cfg.dt)):
+            break
+
+    goal_points = sc.goal if sc.goal is not None else (sc.initial_points[-1] if sc.initial_points is not None else None)
+    goal_error = float(np.linalg.norm(sim.position - np.asarray(goal_points))) if goal_points is not None else math.nan
+    return {
+        "scenario": sc.name,
+        "steps": steps_run,
+        "finished": finished_at is not None,
+        "finished_step": finished_at,
+        "goal_error": goal_error,
+        "final_position": sim.position.tolist(),
+        "reasons": reasons,
+        "timeouts": timeouts,
+        "fallbacks": fallbacks,
+        "dropped_corridors": dropped_corridors,
+        "solve_p50": _percentile(solve_ms, 50),
+        "solve_p95": _percentile(solve_ms, 95),
+        "solve_max": float(np.max(solve_ms)) if solve_ms else math.nan,
+        "step_p50": _percentile(step_ms, 50),
+        "step_p95": _percentile(step_ms, 95),
+        "step_max": float(np.max(step_ms)) if step_ms else math.nan,
+        "max_setpoint_jump": float(np.max(jumps)) if jumps else 0.0,
+        "min_hard_margin": float(np.min(margins)) if margins else math.nan,
+        "lateral_rms": float(np.sqrt(np.mean(np.square(lateral)))) if lateral else math.nan,
+        "lateral_p95": _percentile(lateral, 95),
+        "expect_finish": sc.expect_finish,
+        "expect_reason": sc.expect_reason,
+        "mismatch": sc.mismatch,
+        "note": sc.note,
+        "seed": seed,
+    }
+
+
+def _verdict(record: Dict) -> Tuple[bool, str]:
+    ok = True
+    problems = []
+    if record["expect_finish"] and not record["finished"]:
+        ok = False
+        problems.append("not finished")
+    if not record["expect_finish"] and record["finished"]:
+        ok = False
+        problems.append("unexpectedly finished")
+    if record["reasons"].get(str(Reason.HARD_VIOLATION), 0):
+        ok = False
+        problems.append("hard_violation")
+    if record["expect_reason"] is not None and record["reasons"].get(record["expect_reason"], 0) == 0:
+        ok = False
+        problems.append(f"missing {record['expect_reason']}")
+    if record["timeouts"] and record["steps"] > 5 and record["expect_finish"]:
+        ok = False
+        problems.append(f"timeouts x{record['timeouts']}")
+    return ok, "; ".join(problems)
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--suite", default="all", choices=["all", "nominal", "mismatch", "handover", "line"])
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--out", default=str(_ROOT / "results" / "mpcc_offline.json"))
+    parser.add_argument("--verbose", action="store_true")
+    args = parser.parse_args(argv)
+
+    cfg = ControllerConfig()
+    scenarios = _build_scenarios()
+    if args.suite == "nominal":
+        scenarios = [s for s in scenarios if not s.mismatch]
+    elif args.suite == "mismatch":
+        scenarios = [s for s in scenarios if s.mismatch]
+    elif args.suite == "handover":
+        scenarios = [s for s in scenarios if "handover" in s.name or s.name in {"new_region_rejected", "no_intersection"}]
+    elif args.suite == "line":
+        scenarios = [s for s in scenarios if any(k in s.name for k in ("straight", "start", "path_hold", "through_goal"))]
+
+    print(f"suite={args.suite} scenarios={len(scenarios)} seed={args.seed}")
+    header = (
+        f"{'scenario':<32}{'steps':>6}{'fin':>4}{'goalErr':>9}"
+        f"{'latRMS':>8}{'latP95':>8}{'jump':>7}{'minMar':>8}"
+        f"{'sol50':>7}{'sol95':>7}{'step50':>8}{'timeouts':>9}{'fbk':>4}"
+    )
+    print(header)
+    print("-" * len(header))
+    failed = 0
+    out_records = []
+    for sc in scenarios:
+        record = run_scenario(sc, cfg, args.seed)
+        out_records.append(record)
+        ok, problems = _verdict(record)
+        if not ok:
+            failed += 1
+        print(
+            f"{sc.name:<32}{record['steps']:>6}{'Y' if record['finished'] else 'N':>4}"
+            f"{record['goal_error']:>9.3f}{record['lateral_rms']:>8.3f}{record['lateral_p95']:>8.3f}"
+            f"{record['max_setpoint_jump']:>7.3f}{record['min_hard_margin']:>8.3f}"
+            f"{record['solve_p50']:>7.2f}{record['solve_p95']:>7.2f}{record['step_p50']:>8.2f}"
+            f"{record['timeouts']:>9}{record['fallbacks']:>4} {'!' if not ok else ''}{(' ' + problems) if args.verbose and problems else ''}"
+        )
+
+    out = Path(args.out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps({"suite": args.suite, "seed": args.seed, "records": out_records}, indent=2), encoding="utf-8")
+    print("-" * len(header))
+    print(f"wrote {out}")
+    if failed:
+        print(f"FAILED {failed} scenario(s)")
+        return 1
+    print("all scenarios passed their hard checks")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
