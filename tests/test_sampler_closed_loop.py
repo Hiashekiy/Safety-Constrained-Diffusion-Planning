@@ -59,8 +59,8 @@ def _run_with_spies(sampler, image, start_t, goal_t, regions, monkeypatch):
                        "x": np.asarray(out, dtype=np.float64).copy()})
         return out
 
-    def spy_step(latent, eps, t, rng, clip_x0=None):
-        out = real_step(latent, eps, t, rng, clip_x0=clip_x0)
+    def spy_step(latent, eps, t, rng, clip_x0=None, noise_scale=1.0):
+        out = real_step(latent, eps, t, rng, clip_x0=clip_x0, noise_scale=noise_scale)
         stepped.append({"t": int(t), "clip_x0": clip_x0,
                         "z": np.asarray(latent, dtype=np.float64).copy(),
                         "eps": np.asarray(eps, dtype=np.float64).copy(),
@@ -383,8 +383,8 @@ def test_baseline_mode_applies_the_final_posterior_step(fake_policy, monkeypatch
     stepped = []
     real_step = sampler._ddpm_step
 
-    def spy_step(latent, eps, t, rng, clip_x0=None):
-        out = real_step(latent, eps, t, rng, clip_x0=clip_x0)
+    def spy_step(latent, eps, t, rng, clip_x0=None, noise_scale=1.0):
+        out = real_step(latent, eps, t, rng, clip_x0=clip_x0, noise_scale=noise_scale)
         stepped.append((int(t), np.asarray(out, dtype=np.float64).copy()))
         return out
 
