@@ -246,13 +246,50 @@ function drawGoalMarker(ctx, m, css_size) {
   ctx.fillText("G", p[0], p[1] + 0.5);
 }
 
+function drawTrack(ctx, track, css_size) {
+  if (!track) return 0;
+  var i;
+  if (track.trail && track.trail.length > 1) {
+    ctx.beginPath();
+    for (i = 0; i < track.trail.length; i++) {
+      var q = metresToPixels(track.trail[i][0], track.trail[i][1], css_size);
+      if (i === 0) ctx.moveTo(q[0], q[1]); else ctx.lineTo(q[0], q[1]);
+    }
+    ctx.strokeStyle = '#b91c1c';
+    ctx.lineWidth = 2.4;
+    ctx.stroke();
+  }
+  if (track.outside && track.outside.length) {
+    for (i = 0; i < track.outside.length; i++) {
+      var o = metresToPixels(track.outside[i][0], track.outside[i][1], css_size);
+      ctx.beginPath();
+      ctx.arc(o[0], o[1], 3.4, 0, Math.PI * 2);
+      ctx.fillStyle = '#111827';
+      ctx.fill();
+    }
+  }
+  if (track.prediction && track.prediction.length > 1) {
+    strokePolyline(ctx, track.prediction, css_size, '#f59e0b');
+  }
+  if (track.position) {
+    var p = metresToPixels(track.position[0], track.position[1], css_size);
+    ctx.beginPath();
+    ctx.arc(p[0], p[1], 5.5, 0, Math.PI * 2);
+    ctx.fillStyle = '#b91c1c';
+    ctx.fill();
+    ctx.lineWidth = 1.5;
+    ctx.strokeStyle = '#ffffff';
+    ctx.stroke();
+  }
+  return 1;
+}
 /* One full paint. Returns the layer counts it actually drew, which the offline
    self-test uses to prove the t > 80 gate. */
 function drawScene(st) {
   var ctx = st.ctx;
   var size = st.cssSize;
   var dpr = st.dpr || 1;
-  var counts = { points: 0, sample: 0, polygons: 0, ellipses: 0, centres: 0 };
+  var counts = { points: 0, sample: 0, polygons: 0, ellipses: 0, centres: 0, track: 0 };
 
   ctx.save();
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -291,6 +328,7 @@ function drawScene(st) {
                              stageColor(frame.stage),
                              frame.t === 0 ? POINT_RADIUS * 1.35 : POINT_RADIUS, 1);
   }
+  if (st.track) counts.track = drawTrack(ctx, st.track, size);
   if (st.start_m) drawStartMarker(ctx, st.start_m, size);
   if (st.goal_m) drawGoalMarker(ctx, st.goal_m, size);
   ctx.restore();
@@ -314,6 +352,7 @@ var PanelLogic = window.PanelLogic = {
   displayPoint: displayPoint,
   drawCentres: drawCentres,
   drawDots: drawDots,
+  drawTrack: drawTrack,
   frameDeviation: frameDeviation,
   drawScene: drawScene
 };
@@ -325,6 +364,8 @@ var PanelLogic = window.PanelLogic = {
 var el = {};
 var state = {
   mid: 233,
+  randomMapSeed: null,
+  mapLoading: false,
   map: null,        // {width, height, resolution_m, blocked, mapImage}
   start_m: null,
   goal_m: null,
@@ -335,7 +376,11 @@ var state = {
   cssSize: 0,
   dpr: 1,
   healthTimer: null,
-  ready: false
+  ready: false,
+  track: null,        // {trail, steps, summary, ...} from /api/track
+  trackIndex: 0,
+  trackTimer: null,
+  trackPlaying: false
 };
 
 function setStatus(text, kind) {
@@ -394,14 +439,26 @@ function pollHealth() {
     });
 }
 
-async function loadMap() {
+function loadMap() {
   var mid = parseInt(el.mapId.value, 10);
   if (!isFinite(mid)) { setNote("地图 id 必须是整数"); return; }
-  setNote("正在载入地图 " + mid + " …");
+  return loadMapFrom("/api/map?mid=" + encodeURIComponent(mid), "正在载入地图 " + mid + "…");
+}
+
+function loadRandomMap() {
+  return loadMapFrom("/api/random-map", "正在生成随机障碍地图…");
+}
+
+async function loadMapFrom(url, pendingNote) {
+  if (!state.ready || state.busy || state.mapLoading) return;
+  state.mapLoading = true;
+  refreshButtons();
+  setNote(pendingNote);
   try {
-    var data = await getJson("/api/map?mid=" + encodeURIComponent(mid));
-    state.mid = data.mid;
+    var data = await getJson(url);
     var blocked = decodeBlocked(data.blocked_b64);
+    state.mid = data.mid;
+    state.randomMapSeed = data.random_map_seed == null ? null : data.random_map_seed;
     state.map = {
       width: data.width,
       height: data.height,
@@ -412,12 +469,20 @@ async function loadMap() {
     state.start_m = null;
     state.goal_m = null;
     clearResult();
-    setNote("地图 " + data.mid + " 已载入（" + data.width + "×" + data.height +
-            "，可用轨迹 " + (data.traj_indices ? data.traj_indices.length : 0) + " 条）");
+    el.mapSource.textContent = state.randomMapSeed === null
+      ? "当前地图：" + data.mid
+      : "随机地图 · " + data.obstacle_count + " 组障碍 · 种子 " + state.randomMapSeed;
+    if (state.randomMapSeed === null) {
+      setNote("地图已载入，可用数据集轨迹 " + data.traj_indices.length + " 条");
+    } else {
+      setNote("随机地图已生成，请在空白处点击起点和终点");
+    }
     draw();
-    refreshButtons();
   } catch (err) {
     setNote("地图载入失败：" + err.message);
+  } finally {
+    state.mapLoading = false;
+    refreshButtons();
   }
 }
 
@@ -444,11 +509,13 @@ function buildMapImage(blocked, width, height) {
 }
 
 async function loadTraj() {
-  if (!state.map) { setNote("请先载入地图"); return; }
+  if (!state.map || state.busy || state.mapLoading || state.randomMapSeed !== null) return;
+  var currentMap = state.map;
   var k = parseInt(el.trajK.value, 10);
   if (!isFinite(k)) { setNote("轨迹索引必须是整数"); return; }
   try {
     var data = await getJson("/api/traj?mid=" + encodeURIComponent(state.mid) + "&k=" + encodeURIComponent(k));
+    if (state.map !== currentMap || state.mapLoading || state.busy) return;
     state.start_m = metresFromUnit(data.start_unit);
     state.goal_m = metresFromUnit(data.goal_unit);
     clearResult();
@@ -461,6 +528,7 @@ async function loadTraj() {
 }
 
 function onCanvasClick(ev) {
+  if (state.busy || state.mapLoading) return;
   if (!state.map) { setNote("请先载入地图"); return; }
   var rect = el.canvas.getBoundingClientRect();
   if (!rect.width || !rect.height) return;
@@ -487,13 +555,18 @@ function onCanvasClick(ev) {
 
 function refreshButtons() {
   var ready = !!(state.map && state.start_m && state.goal_m);
-  el.generate.disabled = !ready || state.busy;
+  var locked = !state.ready || state.busy || state.mapLoading;
+  el.generate.disabled = !ready || locked;
+  el.loadMap.disabled = locked;
+  el.randomMap.disabled = locked;
+  el.loadTraj.disabled = locked || !state.map || state.randomMapSeed !== null;
+  el.trajK.disabled = el.loadTraj.disabled;
 }
 
 async function generate() {
-  if (!state.map || !state.start_m || !state.goal_m) return;
+  if (state.busy || state.mapLoading || !state.map || !state.start_m || !state.goal_m) return;
   state.busy = true;
-  el.generate.disabled = true;
+  refreshButtons();
   el.generate.textContent = "采样中…";
   setNote("正在采样，请稍候…");
   try {
@@ -502,11 +575,16 @@ async function generate() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         mid: state.mid,
+        random_map_seed: state.randomMapSeed,
         start_unit: unitFromMetres(state.start_m),
         goal_unit: unitFromMetres(state.goal_m),
         seed: null,
         model: el.selModel.value,
-        centre_rule: el.selCentre.value
+        centre_rule: el.selCentre.value,
+        alpha: parseFloat(el.selAlpha.value),
+        clearance_beta: parseFloat(el.selClearance.value),
+        search_inflation: el.chkSearchInflation.checked,
+        accumulated_field: el.chkAccumulatedField.checked
       })
     });
     var data = await res.json().catch(function () { return null; });
@@ -529,6 +607,15 @@ function applyPayload(payload) {
   state.payload = payload;
   state.index = 0;
   stopPlay();
+  stopTrackPlay();
+  state.track = null;
+  state.trackIndex = 0;
+  if (el.track) {
+    el.track.disabled = false;
+    // the sidebar scrolls; bring the tracking button into view after a plan exists
+    if (el.track.scrollIntoView) el.track.scrollIntoView({ block: 'nearest' });
+    setNote('轨迹已生成，可以点「跟踪演示」看 MPCC 闭环跟踪');
+  }
   el.slider.disabled = false;
   el.slider.min = "0";
   el.slider.max = String(Math.max(0, payload.frames.length - 1));
@@ -559,10 +646,19 @@ function fillInfo(payload) {
     ["终点墙命中", String(payload.final.wall_hits)],
     ["区域内比例", formatNumber(payload.final.inside_fraction, 3)],
     ["g 中位数", formatNumber(payload.final.g_median, 3)],
+    ["搜索方式", payload.search.field_cost_weight == null ? "原搜索" : "累计引导代价"],
+    ["引导搜索膨胀", payload.search.inflation_cells > 0 ? payload.search.inflation_cells + " 格" : "关闭"],
+    ["净空 / 目标距离权重",
+      (payload.search.clearance_beta === undefined ? "-" : String(payload.search.clearance_beta)) +
+      " / " +
+      (payload.search.alpha === undefined ? "-" : String(payload.search.alpha))],
     ["搜索路径长度", formatNumber(payload.search.searched_length_m, 2) + " m"],
     ["引导墙命中", String(payload.guide.wall_hits)],
     ["区域就绪 t", String(payload.regions.ready_t)]
   ];
+  if (typeof payload.final.smoothing_applied === "boolean") {
+    rows.push(["最终轨迹平滑", payload.final.smoothing_applied ? "局部中值去尖刺" : "保留原轨迹"]);
+  }
   for (var i = 0; i < rows.length; i++) {
     var dt = document.createElement("dt");
     dt.textContent = rows[i][0];
@@ -634,7 +730,8 @@ function draw() {
     amplify: f.amplify,
     showSearch: f.showSearch,
     showGuide: f.showGuide,
-    everyN: f.everyN
+    everyN: f.everyN,
+    track: trackFrame()
   });
 }
 
@@ -649,6 +746,100 @@ function resizeCanvas() {
   draw();
 }
 
+function stopTrackPlay() {
+  state.trackPlaying = false;
+  if (state.trackTimer) { clearInterval(state.trackTimer); state.trackTimer = null; }
+  el.track.textContent = '跟踪演示';
+}
+
+function trackFrame() {
+  if (!state.track) return null;
+  var steps = state.track.steps;
+  var index = clamp(state.trackIndex, 0, steps.length - 1);
+  var step = steps[index];
+  var trail = state.track.trail.slice(0, index + 1);
+  var outside = [];
+  for (var i = 0; i <= index && i < steps.length; i++) {
+    var s = steps[i];
+    if (typeof s.c === 'number' && s.c < 0) outside.push(s.p);
+  }
+  return { position: step.p, prediction: step.pred || [], trail: trail, outside: outside };
+}
+
+function updateTrackInfo() {
+  if (!state.track) return;
+  var steps = state.track.steps;
+  var index = clamp(state.trackIndex, 0, steps.length - 1);
+  var step = steps[index];
+  var dt = state.track.dt || 0.1;
+  var clearance = (typeof step.c === 'number') ? formatNumber(step.c, 3) : '—';
+  el.frameInfo.textContent =
+    'MPCC 跟踪 ' + (index + 1) + '/' + steps.length +
+    ' · 离壁 ' + clearance + ' m' +
+    (typeof step.a === 'number' ? ' · 参考限速 ' + formatNumber(step.a, 2) + ' m/s' : '') +
+    (step.on === false ? ' · 约束关闭' : (step.r > 0 ? ' · 约束松弛 ' + step.r + ' m' : '')) +
+    ' · t=' + formatNumber(index * dt, 2) + ' s' +
+    ' · 速度 ' + formatNumber(Math.hypot(step.v[0], step.v[1]), 2) + ' m/s' +
+    ' · 进度 ' + formatNumber(step.s, 2) + ' m' +
+    ' · 轮廓误差 ' + formatNumber(step.e, 3) + ' m' +
+    ' · 预测 ' + (step.pred ? step.pred.length : 0) + ' 点';
+}
+
+function stepTrack() {
+  if (!state.track) { stopTrackPlay(); return; }
+  var last = state.track.steps.length - 1;
+  state.trackIndex = Math.min(state.trackIndex + 1, last);
+  draw();
+  updateTrackInfo();
+  if (state.trackIndex >= last) {
+    var summary = state.track.summary || {};
+    setNote('跟踪结束：轮廓误差 RMS ' + formatNumber(summary.contour_rms_m, 3) +
+            ' m，最大 ' + formatNumber(summary.contour_max_m, 3) + ' m，越界 ' +
+            (summary.violation_steps || 0) + ' 步，最小离壁 ' +
+            formatNumber(summary.clear_min_m, 3) + ' m，约束关闭 ' +
+            formatNumber(100 * (summary.constraint_off_fraction || 0), 1) + '%，最大松弛 ' +
+            formatNumber(summary.constraint_relax_max_m, 3) + ' m，用时 ' +
+            formatNumber(summary.flight_time_s, 1) + ' s，单次求解 ' +
+            formatNumber(summary.solve_ms_mean, 2) + ' ms');
+    stopTrackPlay();
+  }
+}
+
+function startTrackPlay() {
+  if (!state.track) return;
+  stopTrackPlay();
+  state.trackIndex = 0;
+  state.trackPlaying = true;
+  el.track.textContent = '停止跟踪';
+  draw();
+  updateTrackInfo();
+  // one control step per solved sample time, so the replay matches the loop it shows
+  state.trackTimer = setInterval(stepTrack, Math.max(20, Math.round((state.track.dt || 0.1) * 1000)));
+}
+
+async function requestTrack() {
+  if (!state.payload) { setNote('先生成一条轨迹'); return; }
+  if (state.busy) return;
+  var speed = parseFloat(el.trackSpeed.value) || 0.4;
+  var horizon = parseInt(el.trackHorizon.value, 10) || 30;
+  var margin = parseFloat(el.trackMargin && el.trackMargin.value);
+  if (!isFinite(margin) || margin < 0) margin = 0.0;
+  state.busy = true;
+  refreshButtons();
+  setNote('正在用 MPCC 跑闭环跟踪…');
+  try {
+    var data = await getJson('/api/track?speed=' + encodeURIComponent(speed) +
+                             '&horizon=' + encodeURIComponent(horizon) +
+                             '&margin=' + encodeURIComponent(margin));
+    state.track = data;
+    startTrackPlay();
+  } catch (err) {
+    setNote('跟踪失败：' + err.message);
+  } finally {
+    state.busy = false;
+    refreshButtons();
+  }
+}
 function setIndex(value) {
   var frame = frameAt(state.payload, value);
   if (!frame) return;
@@ -685,6 +876,9 @@ function clearResult() {
   state.payload = null;
   state.index = 0;
   stopPlay();
+  stopTrackPlay();
+  state.track = null;
+  state.trackIndex = 0;
   el.slider.disabled = true;
   el.slider.min = "0";
   el.slider.max = "99";
@@ -715,9 +909,15 @@ function initPanel() {
   el.mapId = document.getElementById("map-id");
   el.trajK = document.getElementById("traj-k");
   el.loadMap = document.getElementById("load-map");
+  el.randomMap = document.getElementById("random-map");
+  el.mapSource = document.getElementById("map-source");
   el.loadTraj = document.getElementById("load-traj");
   el.generate = document.getElementById("generate");
   el.selCentre = document.getElementById("sel-centre");
+  el.selClearance = document.getElementById("sel-clearance");
+  el.selAlpha = document.getElementById("sel-alpha");
+  el.chkSearchInflation = document.getElementById("chk-search-inflation");
+  el.chkAccumulatedField = document.getElementById("chk-accumulated-field");
   el.modelConfig = document.getElementById("model-config");
   el.selModel = document.getElementById("sel-model");
   el.statusText = document.getElementById("status-text");
@@ -736,9 +936,15 @@ function initPanel() {
   el.chkSearch = document.getElementById("chk-search");
   el.chkGuide = document.getElementById("chk-guide");
   el.selEvery = document.getElementById("sel-every");
+  el.track = document.getElementById("track");
+  el.trackSpeed = document.getElementById("track-speed");
+  el.trackHorizon = document.getElementById("track-horizon");
+  el.trackMargin = document.getElementById("track-margin");
 
   state.busy = false;
+  refreshButtons();
   el.loadMap.addEventListener("click", loadMap);
+  el.randomMap.addEventListener("click", loadRandomMap);
   el.mapId.addEventListener("keydown", function (ev) {
     if (ev.key === "Enter") { ev.preventDefault(); loadMap(); }
   });
@@ -747,6 +953,12 @@ function initPanel() {
     if (ev.key === "Enter") { ev.preventDefault(); loadTraj(); }
   });
   el.generate.addEventListener("click", generate);
+  if (el.track) {
+    el.track.addEventListener("click", function () {
+      if (state.trackPlaying) { stopTrackPlay(); return; }
+      requestTrack();
+    });
+  }
   el.canvas.addEventListener("click", onCanvasClick);
   el.slider.addEventListener("input", function () { setIndex(parseInt(el.slider.value, 10) || 0); });
   el.play.addEventListener("click", togglePlay);
@@ -760,9 +972,22 @@ function initPanel() {
     updateModelConfig();
     setNote("模型已切换，重新生成后生效");
   });
+  el.chkAccumulatedField.addEventListener("change", function () {
+    el.selAlpha.disabled = el.chkAccumulatedField.checked;
+    setNote("搜索方式已切换，重新生成后生效");
+  });
+  el.chkSearchInflation.addEventListener("change", function () {
+    setNote("引导搜索地图膨胀已" + (el.chkSearchInflation.checked ? "开启" : "关闭") + "，重新生成后生效");
+  });
   el.selCentre.addEventListener("change", function () {
     setNote("区域中心规则已改为" + (el.selCentre.value === "centroid" ? "面积质心" : "Chebyshev") +
             "，重新生成后生效");
+  });
+  el.selClearance.addEventListener("change", function () {
+    setNote("引导搜索净空权重已改为 " + el.selClearance.value + "，重新生成后生效");
+  });
+  el.selAlpha.addEventListener("change", function () {
+    setNote("目标距离权重已改为 " + el.selAlpha.value + "，重新生成后生效");
   });
   document.addEventListener("keydown", onKeyDown);
   window.addEventListener("resize", resizeCanvas);

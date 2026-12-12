@@ -21,12 +21,19 @@ GET /api/map?mid=233
      "map_size_m": float, "blocked_b64": base64 of uint8 rows*cols,
      "traj_indices": [int]}
 
+GET /api/random-map?seed=123  (seed is optional)
+    Same grid fields as /api/map, with mid=null and a reproducible random_map_seed.
+
 GET /api/traj?mid=233&k=14
     {"mid": int, "k": int, "start_unit": [x, y], "goal_unit": [x, y]}
 
-POST /api/sample  body {"mid": int, "start_unit": [x, y], "goal_unit": [x, y],
-                        "seed": int|null, "model": "accelerated"|"standard",
-                        "centre_rule": "chebyshev_guide"|"centroid"}  # 默认为 chebyshev_guide
+POST /api/sample  body {"mid": int OR "random_map_seed": int,
+                        "start_unit": [x, y], "goal_unit": [x, y],
+                        "seed": int|null, "model": "accelerated"|"standard"|"centroid_ddpm"|"centroid_distilled",
+                        "centre_rule": "centroid"|"chebyshev_guide",
+                        "search_inflation": bool,   # 默认为 true
+                        "alpha": float|null,        # 目标距离权重，缺省用服务端默认
+                        "clearance_beta": float|null}  # 净空权重，缺省用服务端默认
     200 {"map": int, "seed": int, "centre_rule": str,
          "guidance_steps": int, "constrained_steps": int, "constrained_timesteps": [int],
          "elapsed_s": float,
@@ -43,14 +50,25 @@ POST /api/sample  body {"mid": int, "start_unit": [x, y], "goal_unit": [x, y],
                      "ellipses": [{"index": int, "centre_m": [x, y], "a_m": float,
                                    "b_m": float, "theta": float}],
                      "stations_m": [[x, y], ...]},
+         "alpha": float, "clearance_beta": float,
          "search": {"path_m": [[x, y], ...], "smoothed_m": [[x, y], ...],
                     "searched_length_m": float, "guide_length_m": float,
-                    "guide_wall_hits": int, "status": str},
+                    "guide_wall_hits": int, "status": str,
+                    "alpha": float, "clearance_beta": float},
          "final": {"points_m": [[x, y], ...], "wall_hits": int,
                    "inside_fraction": float, "g_median": float},
          "guide": {"points_m": [[x, y], ...], "wall_hits": int},
          "warnings": [str]}
     400 {"error": str} on a malformed request or a start/goal on a wall cell.
+
+GET /api/track?speed=&accel_max=&horizon=
+    Replay the last generated plan under the HPIPM MPCC.
+    {"rate_hz": float, "dt": float, "path_length_m": float,
+     "trail": [[x, y], ...],                        # one point per control step
+     "steps": [{"p": [x, y], "v": [vx, vy], "s": float, "e": float,
+                "pred": [[x, y], ...]}],            # prediction horizon of that step
+     "summary": {"contour_rms_m": float, "contour_max_m": float,
+                 "flight_time_s": float, "solve_ms_mean": float}}
 
 Coordinates: the *_unit fields are in the network's [-1, 1] box, everything else
 is in the map frame [0, 10] m with y up (the occupancy row index grows with y).
@@ -61,6 +79,7 @@ from __future__ import annotations
 import argparse
 import base64
 import json
+from secrets import randbits
 import sys
 import threading
 import time
@@ -72,6 +91,7 @@ from urllib.parse import parse_qs, urlparse
 
 import numpy as np
 import torch
+from scipy.ndimage import median_filter
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
@@ -83,27 +103,49 @@ from safety_diffusion.gauge import diffusion_schedule, gauge_values
 from safety_diffusion.gauge.schedule import GUIDANCE_STEPS, NUM_TIMESTEPS
 from safety_diffusion.models import GaugeDiPPERPolicy
 from safety_diffusion.sampling.neural_iris_adapter import NeuralIRISAdapter
+from safety_diffusion.sampling.ray_iris_adapter import make_iris_adapter
 from safety_diffusion.sampling.regions import (regions_from_guide_detailed,
                                               regions_to_unit_box)
 from safety_diffusion.sampling.safe_guide import (inflate_occupancy,
                                                  search_safe_path, simplify_path,
                                                  smooth_path)
 from safety_diffusion.training import GaugeSampler
+from panel_random_map import obstacle_count, random_obstacle_map
 
 CHECKPOINT = ROOT / "third_party/dipper/models/model_logg_epoch_5_batch_71999.pth"
 DISTILLED_CHECKPOINT = ROOT / "outputs/constrained_low_noise_schedule_expanded/full_state.pt"
+CENTROID_DISTILLED_CHECKPOINT = ROOT / "outputs/distill_centroid_no_noise/run100/full_state.pt"
+CENTROID_DISTILLED_1400_CHECKPOINT = ROOT / "outputs/distill_centroid_guide2_constraint8/constrained/full_state.pt"
 SIDE_CHECKPOINT = ROOT / "outputs/gauge_train_160c_s0p1/gauge_side_branch.pt"
+CENTROID_CHECKPOINT = ROOT / "outputs/gauge_train_160c_centroid_s0p1/gauge_side_branch.pt"
 DEFAULT_MODEL = "accelerated"
 MODEL_PRESETS = {
     "accelerated": ("加速版", 2, (79, 55, 32, 16, 8, 4, 2, 0)),
     "standard": ("标准版", GUIDANCE_STEPS, tuple(range(NUM_TIMESTEPS - GUIDANCE_STEPS - 1, -1, -1))),
+    "centroid_ddpm": ("质心重训 · 约束不加噪", GUIDANCE_STEPS, tuple(range(NUM_TIMESTEPS - GUIDANCE_STEPS - 1, -1, -1))),
+    "centroid_distilled": ("质心蒸馏加速版", 2, (79, 55, 32, 16, 8, 4, 2, 0)),
+    "centroid_distilled_1400": ("质心蒸馏 · 1400 次", 2, (79, 55, 32, 16, 8, 4, 2, 0)),
 }
-DEFAULT_CENTRE_RULE = "chebyshev_guide"
+DEFAULT_CENTRE_RULE = "centroid"
+DEFAULT_CLEARANCE_BETA = 0.0
+DEFAULT_SEARCH_ALPHA = 0.0
+"""Goal-distance weight of the guidance search; 0 keeps only the guidance field."""
+"""Obstacle-clearance weight of the guidance search; 0 keeps the search blind to
+distance from walls and only the inflated grid keeps the path feasible."""
 PANEL_DIR = Path(__file__).resolve().parent / "panel"
 RESOLUTION_M = 0.1
 MAP_SIZE_M = 10.0
 TRAJECTORY_LENGTH = 160
+SPIKE_MEDIAN_WINDOW = 5
+SPIKE_THRESHOLD_M = 0.02
 SWITCH_T = NUM_TIMESTEPS - GUIDANCE_STEPS
+MPCC_DIR = ROOT / "catkin_ws_rb2025_team1/src/graduation_robocup/scripts/gauge"
+"""MPCC modules live in the catkin workspace; the panel imports them lazily."""
+TRACK_LAG_TAU = 0.15
+CONSTRAINT_MARGIN_DEFAULT = 0.10
+"""Uniform inward offset applied to every corridor facet, in metres."""
+DEFAULT_TRACK_SPEED = 0.4
+"""First-order lag used to model how PX4's velocity loop follows a setpoint."""
 STATIC_FILES = {"/": ("index.html", "text/html; charset=utf-8"),
                 "/index.html": ("index.html", "text/html; charset=utf-8"),
                 "/panel.js": ("panel.js", "application/javascript; charset=utf-8"),
@@ -148,18 +190,67 @@ def points_payload(points_m: np.ndarray) -> List[List[Optional[float]]]:
     return jsonable(np.asarray(points_m, dtype=np.float64))
 
 
+def segments_are_free(blocked: np.ndarray, points_unit: np.ndarray) -> bool:
+    points_m = to_metres(points_unit)
+    # If the bounding rectangle is clear, every segment inside it is clear.
+    # Pad at grid boundaries to cover rounding in the exact traversal below.
+    low_x, low_y = np.floor((points_m.min(axis=0) - 1e-10) / RESOLUTION_M).astype(int)
+    high_x, high_y = np.floor((points_m.max(axis=0) + 1e-10) / RESOLUTION_M).astype(int)
+    height, width = blocked.shape
+    if (0 <= low_x <= high_x < width and 0 <= low_y <= high_y < height
+            and not blocked[low_y:high_y + 1, low_x:high_x + 1].any()):
+        return True
+
+    for start, end in zip(points_m[:-1], points_m[1:]):
+        cuts = [0.0, 1.0]
+        # Split at grid boundaries so a short crossing through a cell is checked too.
+        for a, b in zip(start / RESOLUTION_M, end / RESOLUTION_M):
+            if a != b:
+                boundaries = np.arange(np.floor(min(a, b)) + 1, np.ceil(max(a, b)))
+                cuts.extend((boundaries - a) / (b - a))
+        cuts = np.sort(cuts)
+        probes = np.r_[cuts, (cuts[:-1] + cuts[1:]) / 2]
+        samples = start + probes[:, None] * (end - start)
+        if wall_hits(blocked, samples - MAP_SIZE_M / 2):
+            return False
+    return True
+
+
+def smooth_final_trajectory(points: np.ndarray, blocked: np.ndarray, regions) -> np.ndarray:
+    if len(points) < SPIKE_MEDIAN_WINDOW or not np.isfinite(points).all():
+        return points
+
+    A, bias, centre, mask = regions
+    result = points.copy()
+    candidate = median_filter(points, size=(SPIKE_MEDIAN_WINDOW, 1), mode="nearest")
+    inside = gauge_values(candidate, centre, A, bias, mask) < 1.0
+    displacement_m = np.linalg.norm(candidate - points, axis=1) * (MAP_SIZE_M / 2)
+    for i in range(1, len(result) - 1):
+        if not inside[i] or displacement_m[i] < SPIKE_THRESHOLD_M:
+            continue
+        proposed = candidate[i]
+        if segments_are_free(blocked, np.stack((result[i - 1], proposed, result[i + 1]))):
+            result[i] = proposed
+    return result
+
+
 class PanelCore:
     """Holds the loaded models and runs one sample per request."""
 
-    def __init__(self, device: str = "cuda", inflation: int = 3, stations: int = 80):
+    def __init__(self, device: str = "cuda", inflation: int = 3, stations: int = 80,
+                 clearance_beta: float = DEFAULT_CLEARANCE_BETA,
+                 alpha: float = DEFAULT_SEARCH_ALPHA):
         self.device = device
         self.inflation = int(inflation)
+        self.clearance_beta = float(clearance_beta)
+        self.alpha = float(alpha)
         self.stations = int(stations)
         self.dataset: Optional[MazeDataset] = None
         self.adapter: Optional[NeuralIRISAdapter] = None
         self.samplers: Dict[str, GaugeSampler] = {}
         self.ready = False
         self.error: Optional[str] = None
+        self.last_plan: Optional[Dict[str, Any]] = None
         self._run_lock = threading.Lock()
 
     def load(self) -> None:
@@ -167,7 +258,7 @@ class PanelCore:
             torch.set_num_threads(2)
             self.dataset = MazeDataset()
             # Match the evaluated search and region construction.
-            self.adapter = NeuralIRISAdapter(crop_m=2.0, patch_size=128, device="cpu")
+            self.adapter = make_iris_adapter(crop_m=2.0, patch_size=128, device=self.device)
             self._alphas = diffusion_schedule()["alphas_cumprod"]
             self._sampler_for(DEFAULT_MODEL)
             self.ready = True
@@ -180,9 +271,14 @@ class PanelCore:
         if model not in self.samplers:
             config = model_config(model)
             policy = GaugeDiPPERPolicy.from_checkpoint(CHECKPOINT, device=self.device)
-            if model == "accelerated":
-                state = torch.load(DISTILLED_CHECKPOINT, map_location="cpu", weights_only=True)
+            if model in ("accelerated", "centroid_distilled", "centroid_distilled_1400"):
+                checkpoint = {"accelerated": DISTILLED_CHECKPOINT,
+                              "centroid_distilled": CENTROID_DISTILLED_CHECKPOINT,
+                              "centroid_distilled_1400": CENTROID_DISTILLED_1400_CHECKPOINT}[model]
+                state = torch.load(checkpoint, map_location="cpu", weights_only=True)
                 policy.load_state_dict(state, strict=True)
+            elif model == "centroid_ddpm":
+                policy.load_side_branch(CENTROID_CHECKPOINT)
             else:
                 policy.load_side_branch(SIDE_CHECKPOINT)
             policy.to(self.device).eval()
@@ -190,21 +286,29 @@ class PanelCore:
                 policy, alphas_cumprod=self._alphas, device=self.device,
                 on_inverse_failure="mark", guidance_steps=config["guidance_steps"],
                 constrained_steps=config["constrained_steps"],
-                constrained_timesteps=config["constrained_timesteps"])
+                constrained_timesteps=config["constrained_timesteps"],
+                **({"constrained_noise_scale": 0.0} if model == "centroid_ddpm" else {}))
         return self.samplers[model]
 
     # -- read-only endpoints -------------------------------------------------
-    def map_payload(self, mid: int) -> Dict[str, Any]:
-        blocked = np.asarray(self.dataset.blocked(int(mid)), dtype=np.uint8)
+    @staticmethod
+    def _grid_payload(blocked: np.ndarray) -> Dict[str, Any]:
         height, width = blocked.shape
+        return {"width": int(width), "height": int(height),
+                "resolution_m": RESOLUTION_M, "map_size_m": MAP_SIZE_M,
+                "blocked_b64": base64.b64encode(blocked.tobytes()).decode("ascii")}
+
+    def map_payload(self, mid: int) -> Dict[str, Any]:
+        blocked = np.asarray(self.dataset.blocked(mid), dtype=np.uint8)
         indices = [k for k in range(100)
-                   if (Path(self.dataset.data_dir) / ("maze_%d_traj_%d.npy" % (int(mid), k))).is_file()]
-        return {
-            "mid": int(mid), "width": int(width), "height": int(height),
-            "resolution_m": RESOLUTION_M, "map_size_m": MAP_SIZE_M,
-            "blocked_b64": base64.b64encode(blocked.tobytes()).decode("ascii"),
-            "traj_indices": indices,
-        }
+                   if (Path(self.dataset.data_dir) / ("maze_%d_traj_%d.npy" % (mid, k))).is_file()]
+        return {**self._grid_payload(blocked), "mid": mid, "traj_indices": indices}
+
+    def random_map_payload(self, seed: Optional[int]) -> Dict[str, Any]:
+        seed = randbits(32) if seed is None else seed
+        blocked = random_obstacle_map(seed, self.inflation)
+        return {**self._grid_payload(blocked), "mid": None, "random_map_seed": seed,
+                "obstacle_count": obstacle_count(blocked)}
 
     def traj_payload(self, mid: int, k: int) -> Dict[str, Any]:
         """Endpoints of the first 160-point window, the unit the network plans in.
@@ -222,18 +326,37 @@ class PanelCore:
                 "goal_unit": jsonable(unit_from_dataset(window[-1]))}
 
     # -- the sample ----------------------------------------------------------
-    def sample(self, mid: int, start_unit, goal_unit, seed: Optional[int],
+    def sample(self, mid: Optional[int], start_unit, goal_unit, seed: Optional[int],
                centre_rule: str = DEFAULT_CENTRE_RULE,
-               model: str = DEFAULT_MODEL) -> Dict[str, Any]:
+               model: str = DEFAULT_MODEL, *,
+               random_map_seed: Optional[int] = None,
+               search_inflation: bool = True,
+               accumulated_field: bool = False,
+               alpha: Optional[float] = None,
+               clearance_beta: Optional[float] = None) -> Dict[str, Any]:
         if not self.ready:
             raise RuntimeError("the model is still loading")
         if centre_rule not in ("chebyshev_guide", "centroid"):
             raise ValueError("centre_rule must be 'chebyshev_guide' or 'centroid', got %r"
                              % (centre_rule,))
-        mid = int(mid)
+        alpha = self.alpha if alpha is None else float(alpha)
+        clearance_beta = (self.clearance_beta if clearance_beta is None
+                          else float(clearance_beta))
+        if not 0.0 <= alpha <= 1.0:
+            raise ValueError("alpha must be between 0 and 1, got %r" % (alpha,))
+        if not np.isfinite(clearance_beta) or clearance_beta < 0.0:
+            raise ValueError("clearance_beta must be finite and >= 0, got %r"
+                             % (clearance_beta,))
+        if (mid is None) == (random_map_seed is None):
+            raise ValueError("select either a dataset map or a random map seed")
+        if random_map_seed is None:
+            blocked = np.asarray(self.dataset.blocked(mid))
+            condition = self.dataset.condition_image(mid)
+        else:
+            blocked = random_obstacle_map(random_map_seed, self.inflation)
+            condition = np.broadcast_to(blocked[..., None], (*blocked.shape, 3)).astype(np.float32) * 100
         start_unit = np.asarray(start_unit, dtype=np.float64).reshape(2)
         goal_unit = np.asarray(goal_unit, dtype=np.float64).reshape(2)
-        blocked = np.asarray(self.dataset.blocked(mid))
         for name, point in (("start", start_unit), ("goal", goal_unit)):
             if np.any(np.abs(point) > 1.0 + 1e-9):
                 raise ValueError(
@@ -242,16 +365,19 @@ class PanelCore:
             if not self._is_free(blocked, to_metres(point)):
                 raise ValueError("%s (%.2f, %.2f m) sits on a blocked cell; move it off the walls"
                                  % ((name,) + tuple(to_metres(point))))
-        warnings = self._clearance_warnings(blocked, start_unit, goal_unit)
+        inflation_cells = self.inflation if search_inflation else 0
+        warnings = self._clearance_warnings(blocked, start_unit, goal_unit, inflation_cells)
 
-        image = torch.as_tensor(self.dataset.condition_image(mid)).permute(2, 0, 1).unsqueeze(0).float()
+        image = torch.as_tensor(condition).permute(2, 0, 1).unsqueeze(0).float()
         start = torch.tensor(start_unit[None], dtype=torch.float32)
         goal = torch.tensor(goal_unit[None], dtype=torch.float32)
         trace: Dict[str, Any] = {}
 
         def provider(guide_unit: np.ndarray, device_name: str):
             guide = np.asarray(guide_unit[0], dtype=np.float64)
-            path_m, info = search_safe_path(blocked, guide, inflation_cells=self.inflation)
+            path_m, info = search_safe_path(blocked, guide, inflation_cells=inflation_cells,
+                                           clearance_beta=clearance_beta, alpha=alpha,
+                                           field_cost_weight=4.0 if accumulated_field else None)
             smoothed = simplify_path(smooth_path(path_m, iterations=3), tolerance_m=0.05)
             seq, stations_m, iris = regions_from_guide_detailed(
                 smoothed - 0.5 * MAP_SIZE_M, blocked, self.adapter,
@@ -270,9 +396,122 @@ class PanelCore:
                                          record_steps=True)
             elapsed = time.perf_counter() - started
 
+        self._remember_plan(result, trace)
         warnings.extend(self._region_warnings(trace, start_unit, goal_unit, result))
         return self._payload(mid, seed, start_unit, goal_unit, result, trace, elapsed, warnings,
-                             centre_rule, model)
+                             centre_rule, model, blocked, random_map_seed,
+                             alpha=alpha, clearance_beta=clearance_beta)
+
+    def _remember_plan(self, result, trace) -> None:
+        """Keep the finished plan so /api/track can replay it without replanning."""
+        trajectory = to_metres(np.asarray(result["trajectory"][0], dtype=np.float64))
+        arc = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(trajectory, axis=0),
+                                                              axis=1))])
+        sequence = trace.get("seq")
+        if sequence is None:
+            self.last_plan = None
+            return
+        regions = [{"A": np.asarray(region.A, dtype=np.float64).round(6).tolist(),
+                    "bias": np.asarray(region.bias, dtype=np.float64).round(6).tolist()}
+                   for region in sequence.regions]
+        self.last_plan = {"trajectory_m": trajectory.round(6).tolist(),
+                          "arc_length": arc.round(6).tolist(), "regions": regions}
+
+    def track(self, speed: Optional[float] = None, accel_max: Optional[float] = None,
+              horizon: Optional[int] = None,
+              margin: Optional[float] = None) -> Dict[str, Any]:
+        """Replay the last plan under the HPIPM MPCC and return the animation frames.
+
+        Each frame carries the position, the velocity command, the travelled path up to
+        that step and the prediction horizon the controller solved for, so the panel can
+        draw the current state, the trail and the look-ahead.
+        """
+        if self.last_plan is None:
+            raise ValueError("generate a trajectory first")
+        if str(MPCC_DIR) not in sys.path:
+            sys.path.insert(0, str(MPCC_DIR))
+        from mpcc_core import ArcLengthPath, MpccConfig
+        from mpcc_hpipm import Corridor, HpipmMpccController
+
+        plan = self.last_plan
+        trajectory = np.asarray(plan["trajectory_m"], dtype=np.float64)
+        constraint_margin = float(CONSTRAINT_MARGIN_DEFAULT if margin is None else margin)
+        corridor = Corridor.from_json({"arc_length": plan["arc_length"],
+                                       "regions": plan["regions"],
+                                       "margin_m": constraint_margin})
+        length = float(corridor.arc_length[-1])
+        cruise = float(DEFAULT_TRACK_SPEED if speed is None else speed)
+        # the panel plans inside 10 m, so the speed scales with the same 0.1 m/px
+        rate = 10.0
+        config = MpccConfig(horizon=int(30 if horizon is None else horizon), dt=1.0 / rate,
+                            cruise_speed=cruise, speed_max=1.5 * cruise,
+                            accel_max=float(6.0 * cruise / 2.0 if accel_max is None
+                                            else accel_max),
+                            jerk_max=20.0, weight_contour=1.0, weight_lag=8.0,
+                            lag_tau=TRACK_LAG_TAU,
+                            weight_speed=0.3, weight_accel=0.5, weight_jerk=0.2,
+                            weight_progress=0.1, weight_margin=1.0, margin_soft_m=0.55,
+                            terminal_scale=10.0, reference_blend=1.0)
+        path = ArcLengthPath(trajectory, sample_ds=None)
+        controller = HpipmMpccController(path, config, corridor)
+
+        position = trajectory[0].copy()
+        velocity = np.zeros(2)
+        progress = 0.0
+        yaw = 0.0
+        gain = (config.dt / TRACK_LAG_TAU) / (1.0 + config.dt / TRACK_LAG_TAU)
+        steps = []
+        trail = [position.round(4).tolist()]
+        contours = []
+        solves = []
+        clearances = []
+        corridor_used = []
+        relaxations = []
+        for _ in range(6000):
+            started = time.perf_counter()
+            command = controller.step(position, velocity, progress, yaw)
+            solves.append(time.perf_counter() - started)
+            progress, yaw = command["s"], command["yaw"]
+            velocity = velocity + (command["velocity"] - velocity) * gain
+            position = position + config.dt * velocity
+            trail.append(position.round(4).tolist())
+            contours.append(float(command["contour_error"]))
+            prediction = controller.last_prediction()[:, ::2]
+            normals, biases = corridor.at(float(progress))
+            clearance = float(np.min(biases - corridor.margin_m - normals @ position))
+            clearances.append(clearance)
+            corridor_used.append(bool(command["corridor_active"]))
+            relaxations.append(float(command["corridor_relax_m"]))
+            steps.append({"p": position.round(4).tolist(),
+                          "v": command["velocity"].round(4).tolist(),
+                          "s": round(float(progress), 4),
+                          "e": round(float(command["contour_error"]), 4),
+                          "c": round(clearance, 4),
+                          "on": bool(command["corridor_active"]),
+                          "r": round(float(command["corridor_relax_m"]), 3),
+                          "a": round(float(command["advance_speed"]), 3),
+                          "pred": prediction.T.round(4).tolist()})
+            if path.length - progress < max(0.1, 0.005 * path.length):
+                break
+        contours = np.asarray(contours)
+        clearance_trace = np.asarray(clearances if clearances else [np.inf])
+        return jsonable({"rate_hz": rate, "dt": config.dt, "speed": cruise,
+                         "path_length_m": round(length, 3),
+                         "margin_m": round(float(corridor.margin_m), 4),
+                         "trail": trail,
+                         "steps": steps,
+                         "summary": {"contour_rms_m": round(float(np.sqrt(np.mean(contours ** 2))), 4),
+                                      "contour_max_m": round(float(np.max(np.abs(contours))), 4),
+                                      "flight_time_s": round(len(steps) * config.dt, 2),
+                                      "clear_min_m": round(float(clearance_trace.min()), 4),
+                                      "violation_steps": int((clearance_trace < 0).sum()),
+                                      "constraint_off_fraction": round(
+                                          float(1.0 - np.mean(corridor_used)) if corridor_used else 0.0, 4),
+                                      "constraint_relax_max_m": round(
+                                          float(max(relax for relax in relaxations
+                                                    if relax >= 0.0)) if any(
+                                              relax >= 0.0 for relax in relaxations) else 0.0, 4),
+                                      "solve_ms_mean": round(1000.0 * float(np.mean(solves)), 3)}})
 
     @staticmethod
     def _is_free(blocked: np.ndarray, point_m: np.ndarray) -> bool:
@@ -281,14 +520,17 @@ class PanelCore:
         row = int(np.floor(point_m[1] / RESOLUTION_M))
         return 0 <= row < height and 0 <= col < width and blocked[row, col] == 0
 
-    def _clearance_warnings(self, blocked: np.ndarray, start_unit, goal_unit) -> List[str]:
-        inflated = inflate_occupancy(blocked, self.inflation)
+    def _clearance_warnings(self, blocked: np.ndarray, start_unit, goal_unit,
+                            inflation_cells: int) -> List[str]:
+        if inflation_cells <= 0:
+            return []
+        inflated = inflate_occupancy(blocked, inflation_cells)
         out = []
         for name, point in (("start", start_unit), ("goal", goal_unit)):
             if not self._is_free(inflated, to_metres(point)):
                 out.append("%s is closer than %.1f m to a wall; the safe search snaps it and "
                            "the first region may not contain it"
-                           % (name, RESOLUTION_M * self.inflation))
+                           % (name, RESOLUTION_M * inflation_cells))
         return out
 
     def _region_warnings(self, trace, start_unit, goal_unit, result) -> List[str]:
@@ -315,9 +557,14 @@ class PanelCore:
         return out
 
     # -- payload -------------------------------------------------------------
-    def _payload(self, mid: int, seed: Optional[int], start_unit, goal_unit,
+    def _payload(self, mid: Optional[int], seed: Optional[int], start_unit, goal_unit,
                  result, trace, elapsed: float, warnings: List[str],
-                 centre_rule: str, model: str) -> Dict[str, Any]:
+                 centre_rule: str, model: str, blocked: np.ndarray,
+                 random_map_seed: Optional[int], *,
+                 alpha: float, clearance_beta: float) -> Dict[str, Any]:
+        # kept apart from the loop-local `alpha` below, which is an alphas_cumprod value
+        search_alpha = float(alpha)
+        search_clearance = float(clearance_beta)
         seq = trace["seq"]
         regions_ready = seq is not None
         frames = []
@@ -347,18 +594,28 @@ class PanelCore:
                      "theta": round(float(region.theta), 6)}
                     for i, region in enumerate(trace["iris"])]
 
-        blocked = np.asarray(self.dataset.blocked(mid))
         final = np.asarray(result["trajectory"][0], dtype=np.float64)
-        final_m = to_metres(final)
-        guide_m = to_metres(np.asarray(result["guide"][0], dtype=np.float64))
         A, bias, centre, mask = trace["regions"]
+        smoothing_applied = False
+        if regions_ready and result["valid"][0]:
+            smoothing_started = time.perf_counter()
+            smoothed_final = smooth_final_trajectory(final, blocked, (A, bias, centre, mask))
+            elapsed += time.perf_counter() - smoothing_started
+            smoothing_applied = not np.array_equal(smoothed_final, final)
+            final = smoothed_final
+        final_m = to_metres(final)
+        if smoothing_applied and frames:
+            frames[-1]["points_m"] = points_payload(final_m)
+        guide_m = to_metres(np.asarray(result["guide"][0], dtype=np.float64))
         values = np.asarray(gauge_values(final, centre, A, bias, mask)) if seq is not None \
             else np.array([np.nan])
         inside = float((values < 1.0).mean()) if seq is not None else None
 
         return jsonable({
-            "map": int(mid), "seed": None if seed is None else int(seed),
+            "map": mid, "random_map_seed": random_map_seed, "seed": seed,
             "centre_rule": centre_rule,
+            "alpha": round(search_alpha, 4),
+            "clearance_beta": round(search_clearance, 4),
             **model_config(model),
             "elapsed_s": round(float(elapsed), 2),
             "start_m": to_metres(start_unit), "goal_m": to_metres(goal_unit),
@@ -372,8 +629,13 @@ class PanelCore:
                        "searched_length_m": trace["info"].get("searched_length_m"),
                        "guide_length_m": trace["info"].get("guide_length_m"),
                        "guide_wall_hits": trace["info"].get("guide_wall_hits"),
+                       "alpha": round(search_alpha, 4),
+                       "clearance_beta": round(search_clearance, 4),
+                       "inflation_cells": trace["info"]["inflation_cells"],
+                       "field_cost_weight": trace["info"]["field_cost_weight"],
                        "status": trace["info"].get("status")},
             "final": {"points_m": points_payload(final_m),
+                      "smoothing_applied": smoothing_applied,
                       "wall_hits": int(wall_hits(blocked, final_m - 0.5 * MAP_SIZE_M)),
                       "inside_fraction": inside,
                       "g_median": float(np.median(values)) if seq is not None else None},
@@ -443,6 +705,10 @@ class PanelHandler(BaseHTTPRequestHandler):
                     return
                 self._json(200, self.core.map_payload(int(query.get("mid", ["233"])[0])))
                 return
+            if parsed.path == "/api/random-map":
+                seed = query.get("seed", [None])[0]
+                self._json(200, self.core.random_map_payload(None if seed is None else int(seed)))
+                return
             if parsed.path == "/api/traj":
                 if not self.core.ready:
                     self._json(503, {"error": "the model is still loading"})
@@ -450,7 +716,23 @@ class PanelHandler(BaseHTTPRequestHandler):
                 self._json(200, self.core.traj_payload(int(query.get("mid", ["233"])[0]),
                                                        int(query.get("k", ["14"])[0])))
                 return
+            if parsed.path == "/api/track":
+                if not self.core.ready:
+                    self._json(503, {"error": "the model is still loading"})
+                    return
+                speed = query.get("speed", [None])[0]
+                accel = query.get("accel_max", [None])[0]
+                horizon = query.get("horizon", [None])[0]
+                margin = query.get("margin", [None])[0]
+                self._json(200, self.core.track(
+                    None if speed is None else float(speed),
+                    None if accel is None else float(accel),
+                    None if horizon is None else int(horizon),
+                    None if margin is None else float(margin)))
+                return
             self._json(404, {"error": "unknown path %s" % parsed.path})
+        except ValueError as exc:
+            self._json(400, {"error": str(exc)})
         except FileNotFoundError as exc:
             self._json(404, {"error": str(exc)})
         except Exception as exc:
@@ -471,10 +753,25 @@ class PanelHandler(BaseHTTPRequestHandler):
             for field in ("guidance_steps", "constrained_steps"):
                 if body.get(field) is not None and body[field] != config[field]:
                     raise ValueError("step counts are fixed by the selected model; reload the page")
-            payload = self.core.sample(int(body["mid"]), body["start_unit"],
+            mid = body.get("mid")
+            random_seed = body.get("random_map_seed")
+            search_inflation = body.get("search_inflation", True)
+            if not isinstance(search_inflation, bool):
+                raise ValueError("search_inflation must be a boolean")
+            accumulated = body.get("accumulated_field", False)
+            if not isinstance(accumulated, bool):
+                raise ValueError("accumulated_field must be a boolean")
+            alpha = body.get("alpha")
+            clearance_beta = body.get("clearance_beta")
+            payload = self.core.sample(None if mid is None else int(mid), body["start_unit"],
                                        body["goal_unit"],
                                        None if seed is None else int(seed),
-                                       str(body.get("centre_rule", DEFAULT_CENTRE_RULE)), model)
+                                       str(body.get("centre_rule", DEFAULT_CENTRE_RULE)), model,
+                                       random_map_seed=None if random_seed is None else int(random_seed),
+                                       search_inflation=search_inflation, accumulated_field=accumulated,
+                                       alpha=None if alpha is None else float(alpha),
+                                       clearance_beta=(None if clearance_beta is None
+                                                       else float(clearance_beta)))
             self._json(200, payload)
         except (KeyError, ValueError, TypeError) as exc:
             self._json(400, {"error": str(exc)})
@@ -484,7 +781,8 @@ class PanelHandler(BaseHTTPRequestHandler):
 
 
 def serve(args) -> int:
-    core = PanelCore(device=args.device, inflation=args.inflation, stations=args.stations)
+    core = PanelCore(device=args.device, inflation=args.inflation, stations=args.stations,
+                     clearance_beta=args.clearance_beta, alpha=args.alpha)
     PanelHandler.core = core
     try:
         server = PanelServer((args.host, args.port), PanelHandler)
@@ -503,7 +801,8 @@ def serve(args) -> int:
 
 
 def dump(args) -> int:
-    core = PanelCore(device=args.device, inflation=args.inflation, stations=args.stations)
+    core = PanelCore(device=args.device, inflation=args.inflation, stations=args.stations,
+                     clearance_beta=args.clearance_beta, alpha=args.alpha)
     core.load()
     if core.error:
         print(core.error, file=sys.stderr)
@@ -531,6 +830,10 @@ def main() -> int:
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--inflation", type=int, default=3)
+    parser.add_argument("--clearance-beta", type=float, default=DEFAULT_CLEARANCE_BETA,
+                        help="obstacle-clearance weight of the guidance search; 0 disables it")
+    parser.add_argument("--alpha", type=float, default=DEFAULT_SEARCH_ALPHA,
+                        help="goal-distance weight of the guidance search; 0 keeps only the field")
     parser.add_argument("--stations", type=int, default=80)
     parser.add_argument("--dump", type=Path, default=None,
                         help="run one sample with the --map/--traj endpoints and write the "

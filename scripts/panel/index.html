@@ -41,6 +41,8 @@
         <input id="map-id" type="number" value="233" min="0" step="1">
         <button id="load-map" type="button">载入</button>
       </div>
+      <button id="random-map" type="button" disabled>随机障碍地图</button>
+      <p id="map-source" class="hint"></p>
     </div>
 
     <div class="card">
@@ -64,12 +66,43 @@
       <div class="row">
         <label for="sel-centre">区域中心</label>
         <select id="sel-centre">
-          <option value="chebyshev_guide" selected>Chebyshev（训练和评测口径）</option>
-          <option value="centroid">面积质心（对照）</option>
+          <option value="centroid" selected>面积质心（训练和评测口径）</option>
+          <option value="chebyshev_guide">Chebyshev（对照）</option>
         </select>
       </div>
+      <div class="row">
+        <label for="sel-clearance">引导搜索净空</label>
+        <select id="sel-clearance">
+          <option value="0" selected>关闭（贴膨胀边界）</option>
+          <option value="0.05">0.05</option>
+          <option value="0.1">0.10（旧口径）</option>
+        </select>
+      </div>
+      <div class="row">
+        <label for="sel-alpha">目标距离权重</label>
+        <select id="sel-alpha">
+          <option value="0" selected>关闭（只跟引导场）</option>
+          <option value="0.15">0.15（旧口径）</option>
+          <option value="0.5">0.50（更贴目标）</option>
+        </select>
+      </div>
+      <label class="check"><input id="chk-accumulated-field" type="checkbox">累计引导代价（试验）</label>
+      <label class="check"><input id="chk-search-inflation" type="checkbox" checked>引导搜索使用地图膨胀</label>
       <p id="model-config" class="hint">采样配置加载中…</p>
       <button id="generate" class="primary" type="button" disabled>生成扩散路径</button>
+    </div>
+
+    <div class="card" id="track-card">
+      <h2>跟踪</h2>
+      <div class="row">
+        <label for="track-speed">巡航 m/s</label>
+        <input id="track-speed" type="number" value="0.4" min="0.05" step="0.05">
+        <label for="track-horizon">步数</label>
+        <input id="track-horizon" type="number" value="30" min="5" step="5">
+        <label for="track-margin">约束收缩 m</label>
+        <input id="track-margin" type="number" value="0.10" min="0" step="0.05">
+      </div>
+      <button id="track" type="button" disabled>跟踪演示（红=已飞，橙=预测）</button>
     </div>
 
     <div class="card">
