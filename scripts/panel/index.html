@@ -102,7 +102,25 @@
         <label for="track-margin">约束收缩 m</label>
         <input id="track-margin" type="number" value="0.10" min="0" step="0.05">
       </div>
+      <div class="row">
+        <label for="track-replan">重规划间隔 s</label>
+        <input id="track-replan" type="number" value="0" min="0" step="0.5">
+      </div>
+      <label class="check"><input id="chk-replan-goal" type="checkbox">勾选后点击地图设重规划目标</label>
       <button id="track" type="button" disabled>跟踪演示（红=已飞，橙=预测）</button>
+    </div>
+
+    <div class="card" id="live-card">
+      <h2>实时仿真</h2>
+      <div class="row">
+        <label for="live-speed">跟踪速度 m/s</label>
+        <input id="live-speed" type="number" value="0.4" min="0.05" step="0.05">
+      </div>
+      <div class="row">
+        <button id="live-start" type="button">开始实时</button>
+        <button id="live-stop" type="button">停止</button>
+      </div>
+      <p>真时钟运行：起点用地图 S，目标点是终点 G（或勾选后点击地图设的点）。运行中点击地图会立即按新目标重新规划并切换跟踪。</p>
     </div>
 
     <div class="card">

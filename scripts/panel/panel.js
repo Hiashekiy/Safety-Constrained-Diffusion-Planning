@@ -246,6 +246,20 @@ function drawGoalMarker(ctx, m, css_size) {
   ctx.fillText("G", p[0], p[1] + 0.5);
 }
 
+function drawReplanGoalMarker(ctx, point_m, css_size) {
+  var p = metresToPixels(point_m[0], point_m[1], css_size);
+  ctx.beginPath();
+  ctx.arc(p[0], p[1], 8.0, 0, Math.PI * 2);
+  ctx.strokeStyle = "#0891b2";
+  ctx.lineWidth = 1.8;
+  ctx.stroke();
+  ctx.fillStyle = "#0891b2";
+  ctx.font = "bold 9px system-ui, sans-serif";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillText("G'", p[0], p[1] - 12);
+}
+
 function drawTrack(ctx, track, css_size) {
   if (!track) return 0;
   var i;
@@ -266,6 +280,16 @@ function drawTrack(ctx, track, css_size) {
       ctx.arc(o[0], o[1], 3.4, 0, Math.PI * 2);
       ctx.fillStyle = '#111827';
       ctx.fill();
+    }
+  }
+  if (track.swaps && track.swaps.length) {
+    for (i = 0; i < track.swaps.length; i++) {
+      var w = metresToPixels(track.swaps[i][0], track.swaps[i][1], css_size);
+      ctx.beginPath();
+      ctx.arc(w[0], w[1], 6.0, 0, Math.PI * 2);
+      ctx.strokeStyle = '#1d4ed8';
+      ctx.lineWidth = 1.8;
+      ctx.stroke();
     }
   }
   if (track.prediction && track.prediction.length > 1) {
@@ -310,7 +334,12 @@ function drawScene(st) {
   if (payload && st.showGuide && payload.guide) {
     strokePolyline(ctx, payload.guide.points_m, size, "#7c3aed");
   }
-  if (payload && frame && drawsRegions(frame)) {
+  var liveRegions = (st.track && st.track.regions) ? st.track.regions : null;
+  if (liveRegions) {
+    if (st.showRegions) counts.polygons = drawPolygons(ctx, everyNth(liveRegions.polygons || [], st.everyN), size);
+    if (st.showEllipses) counts.ellipses = drawEllipses(ctx, everyNth(liveRegions.ellipses || [], st.everyN), size);
+    if (st.showCentres) counts.centres = drawCentres(ctx, everyNth(liveRegions.polygons || [], st.everyN), size);
+  } else if (payload && frame && drawsRegions(frame)) {
     var regions = payload.regions || {};
     if (st.showRegions) counts.polygons = drawPolygons(ctx, everyNth(regions.polygons, st.everyN), size);
     if (st.showEllipses) counts.ellipses = drawEllipses(ctx, everyNth(regions.ellipses, st.everyN), size);
@@ -331,6 +360,7 @@ function drawScene(st) {
   if (st.track) counts.track = drawTrack(ctx, st.track, size);
   if (st.start_m) drawStartMarker(ctx, st.start_m, size);
   if (st.goal_m) drawGoalMarker(ctx, st.goal_m, size);
+  if (st.replan_goal_m) drawReplanGoalMarker(ctx, st.replan_goal_m, size);
   ctx.restore();
   return counts;
 }
@@ -369,6 +399,7 @@ var state = {
   map: null,        // {width, height, resolution_m, blocked, mapImage}
   start_m: null,
   goal_m: null,
+  replan_goal_m: null,
   payload: null,
   index: 0,
   playing: false,
@@ -377,6 +408,10 @@ var state = {
   dpr: 1,
   healthTimer: null,
   ready: false,
+  live: null,         // {trail, position, prediction, swaps, regions} of a live run
+  liveSince: 0,
+  liveRegionsVersion: -1,
+  liveTimer: null,
   track: null,        // {trail, steps, summary, ...} from /api/track
   trackIndex: 0,
   trackTimer: null,
@@ -538,6 +573,20 @@ function onCanvasClick(ev) {
   if (isBlockedCell(state.map.blocked, state.map.width, state.map.height,
                     state.map.resolution_m, m[0], m[1])) {
     setNote("该位置是墙格，已忽略");
+    return;
+  }
+  if (state.live && state.live.running) {
+    state.replan_goal_m = m;
+    postJson("/api/live/goal", { goal_m: [m[0], m[1]] })
+      .then(function () { setNote("已提交新目标，正在重新规划…"); })
+      .catch(function (err) { setNote("重规划请求失败：" + err.message); });
+    draw();
+    return;
+  }
+  if (el.chkReplanGoal && el.chkReplanGoal.checked) {
+    state.replan_goal_m = m;
+    setNote("重规划目标已设置：" + m[0].toFixed(2) + ", " + m[1].toFixed(2) + " m");
+    draw();
     return;
   }
   if (state.start_m && !state.goal_m) {
@@ -723,6 +772,7 @@ function draw() {
     frame: frameAt(state.payload, state.index),
     start_m: state.start_m,
     goal_m: state.goal_m,
+    replan_goal_m: state.replan_goal_m,
     showRegions: f.showRegions,
     showEllipses: f.showEllipses,
     showCentres: f.showCentres,
@@ -731,7 +781,7 @@ function draw() {
     showSearch: f.showSearch,
     showGuide: f.showGuide,
     everyN: f.everyN,
-    track: trackFrame()
+    track: liveFrame() || trackFrame()
   });
 }
 
@@ -763,7 +813,12 @@ function trackFrame() {
     var s = steps[i];
     if (typeof s.c === 'number' && s.c < 0) outside.push(s.p);
   }
-  return { position: step.p, prediction: step.pred || [], trail: trail, outside: outside };
+  var swaps = [];
+  for (var j = 0; j <= index && j < steps.length; j++) {
+    if (steps[j].w === 1) swaps.push(steps[j].p);
+  }
+  return { position: step.p, prediction: step.pred || [], trail: trail,
+           outside: outside, swaps: swaps };
 }
 
 function updateTrackInfo() {
@@ -777,6 +832,7 @@ function updateTrackInfo() {
     'MPCC 跟踪 ' + (index + 1) + '/' + steps.length +
     ' · 离壁 ' + clearance + ' m' +
     (typeof step.a === 'number' ? ' · 参考限速 ' + formatNumber(step.a, 2) + ' m/s' : '') +
+    (step.w === 1 ? ' · 换装' : '') +
     (step.on === false ? ' · 约束关闭' : (step.r > 0 ? ' · 约束松弛 ' + step.r + ' m' : '')) +
     ' · t=' + formatNumber(index * dt, 2) + ' s' +
     ' · 速度 ' + formatNumber(Math.hypot(step.v[0], step.v[1]), 2) + ' m/s' +
@@ -798,7 +854,11 @@ function stepTrack() {
             (summary.violation_steps || 0) + ' 步，最小离壁 ' +
             formatNumber(summary.clear_min_m, 3) + ' m，约束关闭 ' +
             formatNumber(100 * (summary.constraint_off_fraction || 0), 1) + '%，最大松弛 ' +
-            formatNumber(summary.constraint_relax_max_m, 3) + ' m，用时 ' +
+            formatNumber(summary.constraint_relax_max_m, 3) + ' m，重规划 ' +
+            (summary.replans || 0) + ' 次，最大换装跳变 ' +
+            formatNumber(summary.swap_jump_max_mps, 3) + ' m/s' +
+            ((summary.replan_warnings && summary.replan_warnings.length)
+             ? '，重规划告警 ' + summary.replan_warnings.length + ' 条' : '') + '，用时 ' +
             formatNumber(summary.flight_time_s, 1) + ' s，单次求解 ' +
             formatNumber(summary.solve_ms_mean, 2) + ' ms');
     stopTrackPlay();
@@ -824,13 +884,19 @@ async function requestTrack() {
   var horizon = parseInt(el.trackHorizon.value, 10) || 30;
   var margin = parseFloat(el.trackMargin && el.trackMargin.value);
   if (!isFinite(margin) || margin < 0) margin = 0.0;
+  var replan = parseFloat(el.trackReplan && el.trackReplan.value);
+  if (!isFinite(replan) || replan < 0) replan = 0.0;
   state.busy = true;
   refreshButtons();
   setNote('正在用 MPCC 跑闭环跟踪…');
   try {
     var data = await getJson('/api/track?speed=' + encodeURIComponent(speed) +
                              '&horizon=' + encodeURIComponent(horizon) +
-                             '&margin=' + encodeURIComponent(margin));
+                             '&margin=' + encodeURIComponent(margin) +
+                             '&replan=' + encodeURIComponent(replan) +
+                             (state.replan_goal_m
+                              ? '&goal=' + encodeURIComponent(state.replan_goal_m[0] + ',' + state.replan_goal_m[1])
+                              : ''));
     state.track = data;
     startTrackPlay();
   } catch (err) {
@@ -840,6 +906,114 @@ async function requestTrack() {
     refreshButtons();
   }
 }
+/* ------------------------------------------------------------------ *
+ * Real-time session: the server owns the clock, the page polls it.
+ * ------------------------------------------------------------------ */
+async function postJson(url, body) {
+  var res = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body || {})
+  });
+  var data = await res.json().catch(function () { return null; });
+  if (!res.ok) throw new Error((data && data.error) || ("HTTP " + res.status));
+  return data;
+}
+
+function liveFrame() {
+  if (!state.live) return null;
+  return {
+    trail: state.live.trail,
+    position: state.live.position,
+    prediction: state.live.prediction,
+    swaps: state.live.swaps,
+    outside: [],
+    regions: state.live.regions
+  };
+}
+
+function stopLivePolling() {
+  if (state.liveTimer) { clearInterval(state.liveTimer); state.liveTimer = null; }
+}
+
+async function startLive() {
+  if (!state.map) { setNote("请先载入地图"); return; }
+  var start = state.start_m;
+  var goal = state.replan_goal_m || state.goal_m;
+  if (!start || !goal) { setNote("实时仿真需要起点和终点"); return; }
+  var speed = parseFloat(el.liveSpeed && el.liveSpeed.value);
+  if (!isFinite(speed) || speed <= 0) speed = parseFloat(el.trackSpeed.value) || 0.4;
+  var margin = parseFloat(el.trackMargin.value);
+  if (!isFinite(margin) || margin < 0) margin = 0.10;
+  var horizon = parseInt(el.trackHorizon.value, 10) || 30;
+  setNote("实时仿真启动中…");
+  try {
+    var data = await postJson("/api/live/start", {
+      start_m: [start[0], start[1]],
+      goal_m: [goal[0], goal[1]],
+      speed: speed,
+      margin: margin,
+      horizon: horizon,
+      mid: state.randomMapSeed === null ? state.mid : null,
+      random_map_seed: state.randomMapSeed
+    });
+    state.live = { trail: data.trail || [], position: data.position,
+                   prediction: data.prediction || [], swaps: [], regions: data.regions || null,
+                   running: true, status: data.status };
+    state.liveSince = data.trail_total || 0;
+    state.liveRegionsVersion = data.regions_version;
+    stopLivePolling();
+    state.liveTimer = setInterval(pollLive, 100);
+    draw();
+  } catch (err) {
+    setNote("实时仿真启动失败：" + err.message);
+  }
+}
+
+async function stopLive() {
+  stopLivePolling();
+  try { await postJson("/api/live/stop", {}); } catch (err) { /* server may be gone */ }
+  if (state.live) state.live.running = false;
+  setNote("实时仿真已停止");
+  draw();
+}
+
+async function pollLive() {
+  if (!state.live) return;
+  var data;
+  try {
+    data = await getJson("/api/live?since=" + state.liveSince +
+                         "&regions_since=" + state.liveRegionsVersion);
+  } catch (err) {
+    setNote("实时状态读取失败：" + err.message);
+    stopLivePolling();
+    return;
+  }
+  if (data.trail && data.trail.length) state.live.trail = state.live.trail.concat(data.trail);
+  state.live.position = data.position;
+  state.live.prediction = data.prediction || [];
+  state.live.swaps = (data.swaps || []).map(function (s) { return s.p; });
+  state.live.running = !!data.running;
+  state.live.status = data.status;
+  state.liveSince = data.trail_total || state.live.trail.length;
+  state.liveRegionsVersion = data.regions_version;
+  if (data.regions) state.live.regions = data.regions;
+  var metrics = data.metrics || {};
+  var distance = (data.goal_distance_m === null || data.goal_distance_m === undefined)
+    ? "" : " · 距目标 " + formatNumber(data.goal_distance_m, 2) + " m";
+  setNote("实时：" + data.status + " · 进度 " + formatNumber(data.progress, 2) + " m" +
+          distance + " · 换装 " + data.replans + " 次 · 轮廓 RMS " +
+          formatNumber(metrics.contour_rms_m, 3) + " m");
+  if (el.frameInfo && data.velocity) {
+    el.frameInfo.textContent = "实时 · 速度 " +
+      formatNumber(Math.hypot(data.velocity[0], data.velocity[1]), 2) + " m/s · 进度 " +
+      formatNumber(data.progress, 2) + " m · 距目标 " +
+      formatNumber(data.goal_distance_m, 2) + " m · 换装 " + data.replans + " 次";
+  }
+  draw();
+  if (!data.running) stopLivePolling();
+}
+
 function setIndex(value) {
   var frame = frameAt(state.payload, value);
   if (!frame) return;
@@ -937,9 +1111,14 @@ function initPanel() {
   el.chkGuide = document.getElementById("chk-guide");
   el.selEvery = document.getElementById("sel-every");
   el.track = document.getElementById("track");
+  el.liveStart = document.getElementById("live-start");
+  el.liveSpeed = document.getElementById("live-speed");
+  el.liveStop = document.getElementById("live-stop");
   el.trackSpeed = document.getElementById("track-speed");
   el.trackHorizon = document.getElementById("track-horizon");
   el.trackMargin = document.getElementById("track-margin");
+  el.trackReplan = document.getElementById("track-replan");
+  el.chkReplanGoal = document.getElementById("chk-replan-goal");
 
   state.busy = false;
   refreshButtons();
@@ -953,6 +1132,18 @@ function initPanel() {
     if (ev.key === "Enter") { ev.preventDefault(); loadTraj(); }
   });
   el.generate.addEventListener("click", generate);
+  if (el.liveStart) el.liveStart.addEventListener("click", startLive);
+  if (el.liveStop) el.liveStop.addEventListener("click", stopLive);
+  if (el.liveSpeed) {
+    el.liveSpeed.addEventListener("change", function () {
+      var value = parseFloat(el.liveSpeed.value);
+      if (!isFinite(value) || value <= 0) return;
+      if (!state.live || !state.live.running) return;
+      postJson("/api/live/speed", { speed: value })
+        .then(function () { setNote("跟踪速度已改为 " + value + " m/s"); })
+        .catch(function (err) { setNote("设置速度失败：" + err.message); });
+    });
+  }
   if (el.track) {
     el.track.addEventListener("click", function () {
       if (state.trackPlaying) { stopTrackPlay(); return; }
