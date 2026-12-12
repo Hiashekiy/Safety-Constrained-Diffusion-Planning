@@ -107,6 +107,8 @@ class HpipmMpccController:
         self._warm_start: Optional[Tuple[np.ndarray, np.ndarray]] = None
         self._progress = 0.0
         self._acceleration = np.zeros(2)
+        self._last_command: Optional[np.ndarray] = None
+        self._transition_steps = 0
         self._stage_progress = np.zeros(int(self.config.horizon) + 1)
         self._advance_speed = float(self.config.cruise_speed)
         self._prediction_violation = 0.0
@@ -114,6 +116,26 @@ class HpipmMpccController:
         self._last_prediction = np.zeros((2, int(self.config.horizon) + 1))
 
     # -- public ---------------------------------------------------------------
+    def adopt_state(self, other: "HpipmMpccController", measured_speed: float) -> None:
+        """Continue from another controller after a path swap.
+
+        The acceleration state is what decides the next commanded velocity
+        (v_1 = v_0 + dt a_0), so it has to survive the swap; taken from the previous
+        plan it keeps the loop's momentum instead of restarting from zero.
+        """
+        cfg = self.config
+        self._acceleration = np.array(other._acceleration, dtype=np.float64)
+        if other._last_command is not None:
+            self._last_command = np.array(other._last_command, dtype=np.float64)
+        self._transition_steps = max(int(round(float(cfg.transition_s) / float(cfg.dt))), 0)
+        self._advance_speed = max(float(measured_speed),
+                                  0.25 * float(cfg.cruise_speed))
+
+    def set_config(self, config: MpccConfig) -> None:
+        """Swap the tuning. The solver is rebuilt because the box bounds are baked in."""
+        self.config = config
+        self._solver = None
+
     def set_corridor(self, corridor: Optional[Corridor]) -> None:
         if corridor is not None and abs(corridor.arc_length[-1] - self.path.length) > 1e-6:
             scale = self.path.length / corridor.arc_length[-1]
@@ -143,9 +165,21 @@ class HpipmMpccController:
             # lag to make the planned velocity actually arrive one step later
             gain = (cfg.dt / cfg.lag_tau) / (1.0 + cfg.dt / cfg.lag_tau)
             command = velocity + (command - velocity) / gain
+        # right after a hand-over the command is rate limited, then the loop is left
+        # alone: clamping steady flight would fight the corner anticipation in the plan
+        if self._transition_steps > 0 and self._last_command is not None:
+            limit = float(cfg.command_rate_max if cfg.command_rate_max is not None
+                          else cfg.accel_max)
+            max_delta = limit * float(cfg.dt)
+            delta = command - self._last_command
+            swing = float(np.linalg.norm(delta))
+            if max_delta > 0.0 and swing > max_delta:
+                command = self._last_command + delta * (max_delta / swing)
+            self._transition_steps -= 1
         speed = float(np.linalg.norm(command))
         if speed > cfg.speed_max:
             command = command * (cfg.speed_max / speed)
+        self._last_command = np.array(command, dtype=np.float64)
 
         predicted = position + cfg.dt * command
         s_next, _ = self.path.project(predicted, s_now, cfg.project_window_m)

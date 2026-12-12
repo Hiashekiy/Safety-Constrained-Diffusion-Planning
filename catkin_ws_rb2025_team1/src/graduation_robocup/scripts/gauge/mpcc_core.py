@@ -23,7 +23,7 @@ change.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Tuple
+from typing import Optional, Tuple
 
 import numpy as np
 
@@ -52,6 +52,10 @@ class MpccConfig:
     qp_iterations: int = 120
     project_window_m: float = 20.0
     reference_blend: float = 1.0
+    command_rate_max: Optional[float] = None
+    """Slew limit on the commanded velocity, m/s^2. None borrows accel_max."""
+    transition_s: float = 0.5
+    """How long the slew limit stays engaged after a path hand-over, seconds."""
     advance_rate_max: float = 3.0
     """How fast the reference advance may slew, m/s per second."""
     curvature_window_m: float = 0.30

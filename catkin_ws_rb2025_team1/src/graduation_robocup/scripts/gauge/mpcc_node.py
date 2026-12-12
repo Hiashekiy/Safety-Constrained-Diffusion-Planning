@@ -39,6 +39,9 @@ class MpccNode:
         # first order lag of the real velocity loop; measure it with a step input and
         # only then enable the inversion, over estimating it causes overshoot
         self.lag_tau = float(rospy.get_param("~lag_tau", 0.0))
+        # slew limit on the commanded velocity, m/s^2; 0 borrows accel_max
+        command_rate = float(rospy.get_param("~command_rate_max", 0.0))
+        self.command_rate_max = command_rate if command_rate > 0.0 else None
         self.rate_hz = float(rospy.get_param("~rate", 10.0))
         self.frame = rospy.get_param("~coordinate_frame", "local_ned")
         # defaults are the smooth preset validated on the planner output: the cost
@@ -46,6 +49,7 @@ class MpccNode:
         self.config = MpccConfig(
             horizon=int(rospy.get_param("~horizon", 30)),
             lag_tau=float(rospy.get_param("~lag_tau", 0.0)),
+            command_rate_max=self.command_rate_max,
             dt=1.0 / float(rospy.get_param("~rate", 10.0)),
             speed_max=float(rospy.get_param("~speed_max", 3.0)),
             accel_max=float(rospy.get_param("~accel_max", 6.0)),
@@ -71,7 +75,6 @@ class MpccNode:
         self.pose = None
         self.velocity = np.zeros(2)
         self.yaw = 0.0
-        self.hold_cycles = 0
 
         rospy.Subscriber(rospy.get_param("~path", "/" + self.ns + "/gauge/path"),
                          Path, self.path_callback, queue_size=1)
@@ -109,14 +112,33 @@ class MpccNode:
             rospy.logwarn("mpcc: path with %d points ignored", len(points))
             return
         path = ArcLengthPath(points, sample_ds=0.5)
-        previous = self.progress
-        self.controller = HpipmMpccController(path, self.config, self.corridor)
-        # the new path starts at the drone, so progress starts near zero; a stale
-        # progress from the previous path would make the projection jump backwards
-        self.progress = 0.0 if previous <= 0.0 else min(previous, path.length)
-        self.hold_cycles = 2   # keep the previous command for two cycles, no step input
-        rospy.loginfo("mpcc: new path %d points, %.1f m, corridor %s", len(points),
-                      path.length, "yes" if self.corridor is not None else "no")
+        # progress belongs to one path, so it is re-derived on the new one instead of
+        # being carried across; the whole path is searched because a replanned path does
+        # not always start at the vehicle
+        if self.pose is not None:
+            position = np.array([self.pose.pose.position.x, self.pose.pose.position.y])
+            self.progress = float(path.project(position, 0.0, window_m=path.length)[0])
+        else:
+            self.progress = 0.0
+
+        previous = self.controller
+        # a corridor built for another plan is not reused: set_corridor would rescale its
+        # arc length to fit, which warps an obsolete constraint into a plausible looking
+        # one. Until the matching corridor arrives the new path is tracked without it.
+        carried_corridor = self.corridor
+        if (carried_corridor is not None
+                and abs(float(carried_corridor.arc_length[-1]) - path.length) > 0.5):
+            carried_corridor = None
+            rospy.loginfo("mpcc: old corridor dropped, %.1f m vs %.1f m path",
+                          float(self.corridor.arc_length[-1]), path.length)
+        self.controller = HpipmMpccController(path, self.config, carried_corridor)
+        # the warm start belongs to the old path's stage stations, so it is dropped and
+        # the solve is cold; what has to survive is the state the command is built from
+        if previous is not None:
+            self.controller.adopt_state(previous, float(np.linalg.norm(self.velocity)))
+        rospy.loginfo("mpcc: new path %d points, %.1f m, from s=%.2f, corridor %s",
+                      len(points), path.length, self.progress,
+                      "yes" if self.corridor is not None else "no")
 
     def pose_callback(self, msg: PoseStamped) -> None:
         self.pose = msg
@@ -149,8 +171,6 @@ class MpccNode:
         target.velocity.y = float(command["velocity"][1])
         target.velocity.z = 0.0
         target.yaw_rate = float(command["yaw_rate"])
-        if self.hold_cycles > 0:
-            self.hold_cycles -= 1
         self.setpoint_pub.publish(target)
         self.debug_pub.publish(String(data=json.dumps({
             "s": round(float(command["s"]), 2),
