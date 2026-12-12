@@ -25,7 +25,7 @@ from safety_diffusion.data import MazeDataset
 from safety_diffusion.data.gauge_dataset import build_gauge_sample
 from safety_diffusion.gauge import diffusion_schedule
 from safety_diffusion.gauge.mapping import forward_map, gauge_values, inverse_map
-from safety_diffusion.sampling import NeuralIRISAdapter
+from safety_diffusion.sampling import make_iris_adapter
 
 RESOLUTION_M = 0.1
 
@@ -54,7 +54,7 @@ def main() -> int:
     import matplotlib.pyplot as plt
 
     dataset = MazeDataset()
-    adapter = NeuralIRISAdapter(crop_m=2.0, patch_size=128, device="cpu")
+    adapter = make_iris_adapter(crop_m=2.0, patch_size=128, device="cpu")
     sample = build_gauge_sample(args.map, args.traj, dataset=dataset, adapter=adapter, device="cpu")
     A, bias, centre, mask = sample.A, sample.bias, sample.centre, sample.mask
     alphas = diffusion_schedule()["alphas_cumprod"]

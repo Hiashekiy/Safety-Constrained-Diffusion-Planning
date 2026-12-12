@@ -97,9 +97,10 @@ def _snap_cell(row: int, col: int, occupancy: np.ndarray, radius: int = 8) -> Tu
 
 def search_safe_path(blocked: np.ndarray, guide_unit: np.ndarray,
                      inflation_cells: int = DEFAULT_INFLATION_CELLS,
-                     alpha: float = 0.15, clearance_beta: float = 0.10,
+                     alpha: float = 0.0, clearance_beta: float = 0.0,
                      clearance_threshold: float = 3.0,
-                     lam: Optional[float] = None) -> Tuple[np.ndarray, Dict[str, Any]]:
+                     lam: Optional[float] = None, *, field_cost_weight: Optional[float] = None,
+                     record_field: bool = False) -> Tuple[np.ndarray, Dict[str, Any]]:
     """Search a collision-free path that follows `guide_unit` loosely.
 
     `guide_unit` is the guidance-phase estimate in the unit box and may cross
@@ -132,12 +133,13 @@ def search_safe_path(blocked: np.ndarray, guide_unit: np.ndarray,
     field.build(guide_cells)
     result = field.search((start_row, start_col), (goal_row, goal_col), alpha=alpha, gamma=1.0,
                           clearance_beta=clearance_beta, clearance_mode="quadratic_hinge",
-                          clearance_threshold=clearance_threshold)
+                          clearance_threshold=clearance_threshold, field_cost_weight=field_cost_weight)
     info: Dict[str, Any] = {
         "status": result["status"],
         "expanded": int(result["expanded"]),
         "lam": lam,
         "inflation_cells": int(inflation_cells),
+        "field_cost_weight": field_cost_weight,
         "start_snapped": bool(start_moved),
         "goal_snapped": bool(goal_moved),
         "search_ms": float(result.get("total_ms", float("nan"))),
@@ -145,6 +147,9 @@ def search_safe_path(blocked: np.ndarray, guide_unit: np.ndarray,
     if result["status"] != "success":
         raise RuntimeError("field-guided search failed with status %r" % (result["status"],))
 
+    if record_field:
+        info["field_normalised"] = field.normalised()["F_hat"]
+        info["search_blocked"] = occupancy
     path_cells = np.asarray(result["path"], dtype=np.float64)
     path_m = np.stack([(path_cells[:, 1] + 0.5) * RESOLUTION_M,
                        (path_cells[:, 0] + 0.5) * RESOLUTION_M], axis=1)

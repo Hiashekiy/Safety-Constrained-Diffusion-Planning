@@ -75,7 +75,7 @@ $$
 
 沿着一条引导折线按弧长等分取 80 个 station，每个 station 用 Neural-IRIS 预测一个凸区域 $A_i$（最大内接圆 + 边界半空间），相邻两个区域求交得到 $O_i$，最终序列是 80 个原始区域加 79 个交叠区域，末尾复制最后一个，共 160 个槽位，与轨迹点一一对应。
 
-中心取两阶段 Chebyshev 规则（`centre_rule="chebyshev_guide"`）：第一阶段取最大内接圆的圆心，第二阶段在半径不变的前提下向引导点靠拢。实测原始区域中位面积 1.99 m²、内切半径中位 0.526 m、中心到 station 距离中位 0.35 到 0.49 m。
+中心取多边形的**面积质心**（`centre_rule="centroid"`，默认）：$c_i$ 就是该区域多边形的质心，与引导点无关，参考点只由几何决定。在 13063 条全量缓存样本上实测：质心与两阶段 Chebyshev 中心的距离中位 $0.383\ \mathrm{m}$、95 分位 $0.499\ \mathrm{m}$；质心到区域边界的最小距离中位 $0.500\ \mathrm{m}$、最小 $0.226\ \mathrm{m}$；13063 条样本的 GT 仍逐点落在各自区域内。V1 的两阶段 Chebyshev 口径保留为 `centre_rule="chebyshev_guide"`（第一阶段取最大内接圆圆心，第二阶段在半径不变的前提下向引导点靠拢），原始区域中位面积 1.99 m²、内切半径中位 0.526 m。两条规则都不改多边形，安全集不变。
 
 ### 3.2 Gauge 映射与硬约束
 
@@ -125,7 +125,9 @@ side branch 在冻结的 DiPPeR 特征上挂 Polygon-FiLM 调制，参数量 718
 
 膨胀：把障碍图按 8 邻域膨胀 3 次，等价于 $(2\cdot3+1)^2$ 的方形结构元，得到 0.3 m 净空。边界不外扩，所以地图边缘的走廊仍然通行。
 
-搜索：把引导折线转成 $[\mathrm{row},\mathrm{col}]$ 栅格序列，允许穿墙，交给 `GuidanceField.build`；起点终点若落在膨胀带内，吸附到半径 8 格内最近的自由格。搜索参数取库 README 的推荐配方，$\mathrm{lam}\cdot L\approx1.5$（$L$ 是引导路径格数，`lam` 被裁到 0.005 到 0.05）、`alpha=0.15`、`clearance_beta=0.10`、`clearance_threshold=3.0`、曼哈顿距离。
+搜索：把引导折线转成 $[\mathrm{row},\mathrm{col}]$ 栅格序列，允许穿墙，交给 `GuidanceField.build`；起点终点若落在膨胀带内，吸附到半径 8 格内最近的自由格。优先级是 $J(n)=\alpha\hat d_G(n)-（1-\alpha)\hat F(n)+\beta\,R(n)$，其中 $\hat d_G$ 是到目标格的归一化距离、$\hat F$ 是引导场、$R$ 是净空风险。$\mathrm{lam}\cdot L\approx1.5$（$L$ 是引导路径格数，`lam` 被裁到 0.005 到 0.05），曼哈顿距离。
+
+两个权重默认都关：`alpha=0`、`clearance_beta=0`，搜索只跟着引导场走，可行性由 0.3 m 膨胀栅格硬保证。实测（6 张图 × 2 种引导，共 12 组）：关掉后 12 组全部搜到路径并建出 160 个有效区域；路径离墙中位距离从 $0.518\ \mathrm{m}$ 降到 $0.480\ \mathrm{m}$、最小从 $0.317\ \mathrm{m}$ 降到 $0.267\ \mathrm{m}$，也就是贴着膨胀边界走；$\alpha$ 几乎不改路径（12 组里 11 组路径完全一致，1 组变长 $8.34\to8.87\ \mathrm{m}$），主要作用是加速搜索，关掉后扩展节点中位多约五成、最坏 $169\to384$。要恢复旧口径传 `alpha=0.15, clearance_beta=0.10`。
 
 平滑与重采样：搜索结果先做 3 次 Chaikin 角切去掉 0.1 m 栅格楼梯，再 Douglas-Peucker 0.05 m，然后按弧长均分 80 个 station。消融显示平滑对最终指标几乎没有影响（233:14 两种处理的 ADE 都是 0.463 m，213:58 是 0.377 对 0.378 m，218:24 是 0.227 对 0.232 m），保留它是因为它把路径压到 16 个点、站点间距均匀。
 
@@ -140,11 +142,24 @@ side branch 在冻结的 DiPPeR 特征上挂 Polygon-FiLM 调制，参数量 718
 - 折角增强：`--off-label-prob 0.5 --off-label-min-timestep 40` 把一半的高 $t$ 样本的输入隐变量沿路径法向推出一条平滑凸起，epsilon 标签同步改写以保持 $u_0$ 不变；`--smooth-mu 1.0` 的解码平滑项实测梯度只有噪声项的千分之一，属惰性正则。详见 `docs/折角修复方案_错引导增强.md`。
 - 收敛：step 25050（epoch 30）平均 loss 0.1191，step 41400（epoch 50）0.0989，末 epoch 0.0845，最后一步 0.0773。
 - 守卫：side branch 存档写入 `latent_noise_scale`，加载时与代码常量不一致直接抛错，避免用旧尺度权重跑新尺度推理。旧存档（$s=1$）现在会被拒绝，报 `was trained with latent_noise_scale=1, but the code now diffuses with 0.1`。
-- 复现：
+- 中心规则换成面积质心后重训的版本：数据换成 `outputs/sample_cache_160c_centroid`（同一批 13063 条样本，中心由已存半空间重算为质心，实测与新规则全量重建差 $10^{-15}$ 量级），60 epoch × 3265 步 = 195,900 步，13,059 条可用（4 条被 `min_margin` 剔除），首步 loss 0.870、末步 0.044，基座指纹未变（$2829005.632938$ 前后相同）。存档 `outputs/gauge_train_160c_centroid_s0p1/gauge_side_branch.pt`。
+- 复现（质心口径，当前默认）：
 
 ```
-$env:PYTHONPATH="src"; & "E:\CondaEnvData\envs\GGMPC\python.exe" scripts\train_gauge.py --cache-dir outputs\sample_cache_160c --device cuda --epochs 100 --out outputs\gauge_train_160c_s0p1
+$env:PYTHONPATH="src"; & "E:\CondaEnvData\envs\GGMPC\python.exe" scripts\recentre_cache.py --source outputs\sample_cache_160c --out outputs\sample_cache_160c_centroid
+$env:PYTHONPATH="src"; & "E:\CondaEnvData\envs\GGMPC\python.exe" scripts\train_gauge.py --cache-dir outputs\sample_cache_160c_centroid --device cuda --epochs 60 --out outputs\gauge_train_160c_centroid_s0p1
 ```
+
+换中心规则前后的四臂对照（`scripts/eval_hard.py`，19 对固定样本 × 4 种子，2+4 调用）：
+
+| 权重 | 区域口径 | 成功 / 失败 | ADE | 折痕 | 落区 | 撞墙 |
+| --- | --- | --- | --- | --- | --- | --- |
+| 旧（Chebyshev 重训） | Chebyshev | 67 / 9 | 0.305 m | 0.216 m | 1.00 | 0 |
+| 旧 | 面积质心 | 67 / 9 | 0.307 m | 0.205 m | 1.00 | 0 |
+| 新（质心重训） | 面积质心 | 76 / 0 | 0.443 m | 0.188 m | 1.00 | 0 |
+| 新 | Chebyshev | 76 / 0 | 0.459 m | 0.229 m | 1.00 | 0 |
+
+按 67 个共同样本配对比较才有可比性：旧权重质心口径 ADE $0.307$、折痕 $0.205$，新权重质心口径 ADE $0.295$、折痕 $0.186$，也就是 ADE 降 4%、折痕降 9%，同时把旧权重的 9 次失败全部变成有效解（这 9 次都是难样本，把全体 76 次的 ADE 拉到 $0.443$）。新权重配质心区域优于配 Chebyshev 区域（$0.443$ 对 $0.459$，折痕 $0.188$ 对 $0.229$），说明训练与推理口径一致确实有收益。
 
 ## 5 实测证据
 
@@ -255,7 +270,9 @@ $env:PYTHONPATH="src"; & "E:\CondaEnvData\envs\GGMPC\python.exe" scripts\visuali
 | 安全引导 | `src/safety_diffusion/sampling/safe_guide.py`、`scripts/demo_safe_guide_pipeline.py` |
 | 缓存 | `src/safety_diffusion/data/sample_cache.py`、`scripts/build_training_set.py` |
 | 审计 | `scripts/audit_*.py`、`outputs/collision_audit/README.md` |
-| 训练产物 | `outputs/gauge_train_160c_s0p1/` |
+| 训练产物 | `outputs/gauge_train_160c_s0p1/`（Chebyshev 口径）、`outputs/gauge_train_160c_centroid_s0p1/`（面积质心口径） |
+| 缓存重算中心 | `scripts/recentre_cache.py`（从已存半空间重算质心，13,063 条约 4.5 分钟） |
+| 可安装规划包 | `packages/gauge_planner/`，产物 `gauge_planner-0.1.0-py3-none-any.whl` |
 | 可视化 | `scripts/visualise_regions.py`、`scripts/visualise_sampling.py`、`scripts/visualise_trained_model.py`、`scripts/diagnose_gauge_snr.py` |
 
 ## 9 与 V7 设计文档的差异

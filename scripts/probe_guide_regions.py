@@ -16,7 +16,7 @@ from safety_diffusion.data.traj_map import wall_hits
 from safety_diffusion.gauge import diffusion_schedule
 from safety_diffusion.geometry.regions import build_region_sequence
 from safety_diffusion.models import GaugeDiPPERPolicy
-from safety_diffusion.sampling import NeuralIRISAdapter, fixed_count_stations
+from safety_diffusion.sampling import make_iris_adapter, fixed_count_stations
 from safety_diffusion.sampling.neural_iris_adapter import NeuralIRISError
 from safety_diffusion.sampling.regions import regions_from_guide, snap_stations_to_free
 
@@ -46,7 +46,7 @@ def guide_trajectory(condition, traj_m, seed=0):
 
 def main() -> int:
     dataset = MazeDataset()
-    adapter = NeuralIRISAdapter(crop_m=2.0, patch_size=128, device="cpu")
+    adapter = make_iris_adapter(crop_m=2.0, patch_size=128, device="cpu")
     for mid, k in ((0, 0), (4813, 0)):
         blocked, traj_m, pair = dataset.sample(mid, k)
         guide = guide_trajectory(dataset.condition_image(int(pair[0])), traj_m)

@@ -1,0 +1,33 @@
+{
+  "data": {
+    "patch_size": 128,
+    "num_rays": 32,
+    "origin": [
+      64,
+      64
+    ],
+    "ray_margin_cells": 1,
+    "sdf_clip_cells": 60,
+    "source_dir": "data/iris-dataset/splits",
+    "output_dir": "data/ray-cache",
+    "workers": 6
+  },
+  "model": {
+    "num_rays": 32,
+    "stem_channels": 4,
+    "ellipse_samples_radii": [
+      0,
+      0.6,
+      1
+    ],
+    "ellipse_samples_counts": [
+      1,
+      16,
+      32
+    ]
+  },
+  "decode": {
+    "default": "argmax_pi",
+    "allow_safe_filter": true
+  }
+}

@@ -69,15 +69,15 @@ def test_non_finite_halfspaces_raise():
         adapter.infer(_free_map(), centres, resolution_m=0.1, batch_size=1)
 
 
-def test_station_outside_region_raises():
+def test_station_outside_region_is_reported_without_rejecting_it():
     centres = np.array([[5.0, 5.0]])
     # The ellipse centre sits at patch pixel (10, 10), far from the seed station.
     c_px = np.array([10.0, 10.0])
     bias_px = NORMALS @ c_px + 2.0
     adapter = _adapter_with(([NORMALS], [bias_px], [np.eye(2)], [c_px]))
-    with pytest.raises(NeuralIRISError) as excinfo:
-        adapter.infer(_free_map(), centres, resolution_m=0.1, batch_size=1)
-    assert "outside" in str(excinfo.value)
+    [region] = adapter.infer(_free_map(), centres, resolution_m=0.1, batch_size=1)
+    assert not region.station_covered
+    assert region.area() > 0.0
 
 
 def test_raise_policy_refuses_an_unusable_region():

@@ -30,7 +30,7 @@ from safety_diffusion.gauge import diffusion_schedule
 from safety_diffusion.gauge.schedule import GUIDANCE_STEPS, NUM_TIMESTEPS
 from safety_diffusion.data.traj_map import wall_hits
 from safety_diffusion.models import GaugeDiPPERPolicy
-from safety_diffusion.sampling.neural_iris_adapter import NeuralIRISAdapter
+from safety_diffusion.sampling.ray_iris_adapter import make_iris_adapter
 from safety_diffusion.sampling.regions import regions_from_guide, regions_to_unit_box
 from safety_diffusion.sampling.safe_guide import search_safe_path, simplify_path, smooth_path
 from safety_diffusion.training import GaugeSampler
@@ -177,7 +177,7 @@ def main() -> int:
     policy.load_side_branch(args.side_checkpoint)
     policy.to("cuda")
 
-    adapter = NeuralIRISAdapter(crop_m=2.0, patch_size=128, device="cpu") if args.guide == "search" else None
+    adapter = make_iris_adapter(crop_m=2.0, patch_size=128, device="cpu") if args.guide == "search" else None
     summary = []
     for piece in args.pairs.split(","):
         mid, traj = (int(v) for v in piece.strip().split(":"))

@@ -27,7 +27,7 @@ from safety_diffusion.data.gauge_dataset import build_gauge_sample
 from safety_diffusion.data.traj_map import wall_hits
 from safety_diffusion.gauge import diffusion_schedule, gauge_values
 from safety_diffusion.models import GaugeDiPPERPolicy
-from safety_diffusion.sampling import NeuralIRISAdapter
+from safety_diffusion.sampling import make_iris_adapter
 from safety_diffusion.sampling.regions import regions_from_guide, regions_to_unit_box
 from safety_diffusion.training import GaugeSampler
 
@@ -54,12 +54,15 @@ def main() -> int:
     parser.add_argument("--guidance-steps", type=int, default=2)
     parser.add_argument("--constrained-steps", type=int, default=4)
     parser.add_argument("--tag", type=str, default="")
+    parser.add_argument("--centre-rule", default=None, choices=("centroid", "chebyshev_guide"),
+                        help="Gauge centre rule of the rebuilt regions; default is the library default")
     parser.add_argument("--device", type=str, default="cuda")
     parser.add_argument("--out", type=Path, default=ROOT / "outputs" / "eval_hard")
     args = parser.parse_args()
 
     dataset = MazeDataset()
-    adapter = NeuralIRISAdapter(crop_m=2.0, patch_size=128, device=args.device)
+    adapter = make_iris_adapter(crop_m=2.0, patch_size=128, device=args.device)
+    centre_rule = args.centre_rule
     policy = GaugeDiPPERPolicy.from_checkpoint(BASE, device=args.device)
     policy.eval()
     if args.full_state is not None:
@@ -114,7 +117,8 @@ def main() -> int:
 
         def provider(guide_unit, device, blocked=blocked):
             guide_m = np.asarray(guide_unit[0], dtype=np.float64) * 5.0
-            seq, _ = regions_from_guide(guide_m, blocked, adapter, on_invalid="copy_previous")
+            seq, _ = regions_from_guide(guide_m, blocked, adapter, on_invalid="copy_previous",
+                                        centre_rule=centre_rule)
             A, bias, centre, mask = regions_to_unit_box(seq)
             return (A[None], bias[None], centre[None], mask[None])
 

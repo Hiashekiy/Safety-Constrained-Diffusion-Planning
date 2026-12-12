@@ -1,0 +1,2 @@
+recursive-include gauge_planner/_vendor/third_party *.py
+include README.md

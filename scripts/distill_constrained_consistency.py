@@ -12,8 +12,9 @@ import torch
 from torch.nn import functional as F
 
 from distill_guide_consistency import (FROZEN, ROOT, GaugeSampler, MazeDataset,
-    NeuralIRISAdapter, SEEDS, build_gauge_sample, build_policy, clearance_loss,
+    SEEDS, build_gauge_sample, build_policy, clearance_loss,
     diffusion_schedule, occupancy_clearance, pin_endpoints, tensors)
+from safety_diffusion.sampling.ray_iris_adapter import make_iris_adapter
 from eval_hard import crease, to_m
 from safety_diffusion.data.sample_cache import CachedSamples
 from safety_diffusion.data.traj_map import RES, wall_hits
@@ -37,9 +38,10 @@ def make_sampler(policy, device, calls, timesteps=None):
                         constrained_timesteps=timesteps)
 
 
-def searched_regions(guide, blocked, adapter, inflation):
+def searched_regions(guide, blocked, adapter, inflation, clearance_beta=0.0):
     try:
-        path, _ = search_safe_path(blocked, guide, inflation_cells=inflation)
+        path, _ = search_safe_path(blocked, guide, inflation_cells=inflation,
+                                   clearance_beta=clearance_beta)
     except RuntimeError as exc:
         raise RejectedScenario("search") from exc
     try:
@@ -178,7 +180,7 @@ def train(args):
     for parameter in side:
         parameter.requires_grad_(True)
     optimizer = torch.optim.AdamW(side, lr=args.lr, weight_decay=1e-6)
-    adapter = NeuralIRISAdapter(device="cpu")
+    adapter = make_iris_adapter(device="cpu")
     reject = Counter()
     history = []
     consumed = args.skip_candidates
@@ -313,7 +315,7 @@ def evaluate(args):
                      else build_policy(args.device, args.reference_checkpoint))
         comparisons["reference"] = make_sampler(reference, args.device, args.reference_calls)
     dataset = MazeDataset()
-    adapter = NeuralIRISAdapter(device="cpu")
+    adapter = make_iris_adapter(device="cpu")
     rows = []
     rejected = Counter()
     for item in json.loads(args.frozen_maps.read_text()):

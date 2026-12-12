@@ -16,6 +16,7 @@ from typing import List, Optional, Sequence
 
 import numpy as np
 
+from ..geometry.batch import patches_batch
 from ..geometry.halfspaces import AREA_EPS, ordered_ring
 
 def _find_dir(*names: str) -> Path:
@@ -115,9 +116,9 @@ class NeuralIRISAdapter:
         """One safe region per station, in metres.
 
         A region is only returned when Neural-IRIS produced usable halfspaces
-        (finite, bounded polygon with positive area) *and* the seed station lies
-        inside it. Otherwise `NeuralIRISError` is raised naming the station
-        index: there is no fallback region, because the crop rectangle has never
+        (finite, bounded polygon with positive area). Seed station coverage is
+        recorded in `station_covered`. For unusable halfspaces, `NeuralIRISError`
+        names the station index. There is no fallback region because the crop rectangle has never
         been separated from the obstacles and is not a safe set.
         """
         if on_invalid != "raise":
@@ -125,7 +126,7 @@ class NeuralIRISAdapter:
         centres_m = np.atleast_2d(np.asarray(centres_m, dtype=np.float64))
         if centres_m.size == 0:
             return []
-        patches = np.stack([self.patch(blocked, resolution_m, c) for c in centres_m])
+        patches = patches_batch(blocked, resolution_m, centres_m, self.crop_m, self.patch_size)
         a_mat, b_vec, p_mat, c_pix = self._batch(
             patches, patch_size=self.patch_size, device=self.device, model_path=self.model_path
         )
@@ -164,11 +165,6 @@ class NeuralIRISAdapter:
                     f"{reg.area():.3e} m^2"
                 )
             reg.station_covered = bool(reg.contains(centre[None, :])[0])
-            if not reg.station_covered:
-                raise NeuralIRISError(
-                    f"station {index}: seed station {centre.tolist()} m is outside the "
-                    "generated safe region"
-                )
             regions.append(reg)
         return regions
 

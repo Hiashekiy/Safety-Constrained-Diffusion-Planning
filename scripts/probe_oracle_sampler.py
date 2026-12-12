@@ -21,7 +21,7 @@ sys.path.insert(0, str(ROOT / "src"))
 from safety_diffusion.data import MazeDataset
 from safety_diffusion.gauge import (CONSTRAINED_LAMBDA, LATENT_NOISE_SCALE,
                                     diffusion_schedule, gauge_values, inverse_map)
-from safety_diffusion.sampling import NeuralIRISAdapter, fixed_count_stations
+from safety_diffusion.sampling import make_iris_adapter, fixed_count_stations
 from safety_diffusion.sampling.regions import regions_from_guide, regions_to_unit_box
 from safety_diffusion.training import GaugeSampler
 
@@ -36,6 +36,9 @@ class OraclePolicy:
 
     def encode_obs(self, image, start, goal):  # pragma: no cover - unused
         return torch.zeros(image.shape[0], 516)
+
+    def region_features(self, A, bias, centre, mask):  # pragma: no cover - unused
+        return torch.zeros(A.shape[0], A.shape[1], 128)
 
     def __call__(self, sample, timestep, obs_cond=None, region_A=None, region_bias=None,
                  region_centre=None, region_mask=None, polygon_gate=0.0, **kwargs):
@@ -63,7 +66,7 @@ def main() -> int:
     dataset = MazeDataset()
     blocked, traj_m, pair = dataset.sample(0, 0)
     print(f"sample maze_0 traj_0 -> map {pair[0]} ({pair[3]})")
-    adapter = NeuralIRISAdapter(crop_m=2.0, patch_size=128, device=device)
+    adapter = make_iris_adapter(crop_m=2.0, patch_size=128, device=device)
     seq, _ = regions_from_guide(traj_m, blocked, adapter, stations=80,
                                 on_invalid="copy_previous")
     if not seq.valid:

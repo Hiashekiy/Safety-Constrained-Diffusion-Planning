@@ -14,6 +14,7 @@ appears as the network input `x_t = F_{P,1}(z_t)` and as the final decode
 
 from __future__ import annotations
 
+import os
 from typing import Dict
 
 import numpy as np
@@ -26,7 +27,7 @@ CONSTRAINED_LAMBDA = 1.0
 # z itself. A trajectory point sits about 0.1 unit from its region centre while
 # the diffusion noise has unit scale, so s = 0.1 puts data and noise on the same
 # order and keeps the noise residual inside the region.
-LATENT_NOISE_SCALE = 0.1
+LATENT_NOISE_SCALE = float(os.environ.get("GAUGE_LATENT_NOISE_SCALE", "0.1"))
 
 # The constrained phase injects posterior noise only where it earns its keep. Each
 # injected draw is i.i.d. per point, so it perturbs neighbouring points differently

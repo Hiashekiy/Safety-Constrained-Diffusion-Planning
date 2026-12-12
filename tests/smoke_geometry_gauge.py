@@ -23,6 +23,7 @@ from safety_diffusion.gauge import (
 from safety_diffusion.data.gauge_dataset import trajectory_window
 from safety_diffusion.geometry import build_region_sequence
 from safety_diffusion.geometry.chebyshev import chebyshev_centre
+from safety_diffusion.geometry.halfspaces import centroid
 from safety_diffusion.geometry.regions import ORIGINAL_REGION_COUNT, REGION_LENGTH
 from safety_diffusion.sampling import NeuralIRISAdapter, fixed_count_stations
 
@@ -40,7 +41,8 @@ def main() -> int:
     regions = adapter.infer(blocked, stations, resolution_m=0.1, batch_size=ORIGINAL_REGION_COUNT)
     print("regions", len(regions), "crop_m", adapter.crop_m)
 
-    seq = build_region_sequence(regions, length=REGION_LENGTH, stations_m=stations)
+    seq = build_region_sequence(regions, length=REGION_LENGTH, stations_m=stations,
+                                centre_rule="chebyshev_guide")
     print("sequence", len(seq), "kinds", seq.kinds[:4], seq.kinds[-2:])
     print("diagnostics", {k: round(v, 4) if isinstance(v, float) else v for k, v in seq.diagnostics.items()})
     assert seq.kinds[0] == "original" and seq.kinds[1] == "overlap" and seq.kinds[158] == "original"
@@ -60,6 +62,17 @@ def main() -> int:
         assert abs(seq.radius[index] - radius) < 1e-9
         assert (seq.bias[index][edges] - seq.A[index][edges] @ centre).min() >= radius - 1e-9
     print("centre rules ok")
+
+    # the default rule with stations is now the area centroid of each polygon
+    default_seq = build_region_sequence(regions, length=REGION_LENGTH, stations_m=stations)
+    assert default_seq.diagnostics["centre_rule"] == "centroid"
+    assert default_seq.diagnostics["radius_kind"] == "centroid_margin"
+    for index in (0, 1, 2, 79, 80, 158):
+        edges = default_seq.mask[index]
+        expected = centroid(default_seq.regions[index].vertices)
+        assert np.allclose(default_seq.centre[index], expected, atol=1e-9)
+        assert (default_seq.bias[index][edges] - default_seq.A[index][edges] @ expected).min() > 0.0
+    print("default centroid rule ok")
 
     gt = window
     margins = gt_margins(gt, seq.centre, seq.A, seq.bias, seq.mask)

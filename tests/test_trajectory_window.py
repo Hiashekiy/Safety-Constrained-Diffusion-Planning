@@ -133,7 +133,7 @@ def _guide_point(stations: np.ndarray, index: int) -> np.ndarray:
 
 def test_centres_are_two_stage_chebyshev_centres():
     regions, stations = _chain(spacing=0.5)
-    seq = build_region_sequence(regions, stations_m=stations)
+    seq = build_region_sequence(regions, stations_m=stations, centre_rule="chebyshev_guide")
 
     assert seq.diagnostics["centre_rule"] == "chebyshev_guide"
     assert seq.diagnostics["chebyshev_radius_min"] > 0.0
@@ -151,9 +151,25 @@ def test_centres_are_two_stage_chebyshev_centres():
     assert seq.min_offset > 0.0
 
 
-def test_every_offset_is_at_least_the_optimal_radius():
+def test_the_default_centre_with_stations_is_the_area_centroid():
+    """A station set alone must no longer select the Chebyshev rule."""
+    from safety_diffusion.geometry.halfspaces import centroid
+
     regions, stations = _chain(spacing=0.5)
     seq = build_region_sequence(regions, stations_m=stations)
+
+    assert seq.diagnostics["centre_rule"] == "centroid"
+    assert seq.diagnostics["radius_kind"] == "centroid_margin"
+    for index, region in enumerate(seq.regions):
+        assert np.allclose(region.centre, centroid(region.vertices), atol=1e-9)
+        offsets = region.bias - region.A @ region.centre
+        assert offsets.min() > 0.0
+        assert seq.radius[index] == pytest.approx(float(offsets.min()))
+
+
+def test_every_offset_is_at_least_the_optimal_radius():
+    regions, stations = _chain(spacing=0.5)
+    seq = build_region_sequence(regions, stations_m=stations, centre_rule="chebyshev_guide")
     for index, region in enumerate(seq.regions):
         offsets = region.bias - region.A @ region.centre
         assert offsets.min() >= region.radius - TOL
@@ -172,7 +188,7 @@ def test_adapter_centres_are_kept_without_stations():
 def test_guide_point_outside_the_overlap_is_projected_not_refused():
     """Stations near the left edge: their midpoint misses the [i+1, i+2] overlap strip."""
     regions, stations = _chain(spacing=1.0, station_offset=0.1)
-    seq = build_region_sequence(regions, stations_m=stations)
+    seq = build_region_sequence(regions, stations_m=stations, centre_rule="chebyshev_guide")
 
     assert seq.diagnostics["centre_rule"] == "chebyshev_guide"
     assert seq.diagnostics["stage2_moved"] >= 0
@@ -189,7 +205,7 @@ def test_station_outside_its_polygon_no_longer_refuses_the_region():
     regions, stations = _chain()
     stations = stations.copy()
     stations[7] = np.array([50.0, 50.0])
-    seq = build_region_sequence(regions, stations_m=stations)
+    seq = build_region_sequence(regions, stations_m=stations, centre_rule="chebyshev_guide")
 
     region = seq.regions[14]
     assert np.allclose(region.centre, chebyshev_centre(region.A, region.bias, stations[7])[0])

@@ -22,7 +22,7 @@ from safety_diffusion.data.sample_cache import CachedSamples
 from safety_diffusion.data.traj_map import RES, wall_hits
 from safety_diffusion.gauge import diffusion_schedule
 from safety_diffusion.models import GaugeDiPPERPolicy
-from safety_diffusion.sampling import NeuralIRISAdapter
+from safety_diffusion.sampling import make_iris_adapter
 from safety_diffusion.sampling.regions import regions_from_guide
 from safety_diffusion.training import GaugeSampler
 from safety_diffusion.training.inference import CLIP_SAMPLE_RANGE
@@ -203,7 +203,7 @@ def evaluate(args):
     sampler = GaugeSampler(policy, alphas_cumprod=diffusion_schedule()["alphas_cumprod"],
                            device=args.device, guidance_steps=args.calls, constrained_steps=4)
     dataset = MazeDataset()
-    adapter = NeuralIRISAdapter(device=args.device)
+    adapter = make_iris_adapter(device=args.device)
     rows = []
     for item in json.loads(args.frozen_maps.read_text(encoding="utf-8")):
         sample = build_gauge_sample(item["map"], item["traj"], dataset=dataset, adapter=adapter,

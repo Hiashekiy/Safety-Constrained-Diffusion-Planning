@@ -32,7 +32,7 @@ from safety_diffusion.data.traj_map import wall_hits
 from safety_diffusion.gauge import diffusion_schedule, gauge_values
 from safety_diffusion.geometry.halfspaces import vertices_from_halfspaces
 from safety_diffusion.models import GaugeDiPPERPolicy
-from safety_diffusion.sampling.neural_iris_adapter import NeuralIRISAdapter
+from safety_diffusion.sampling.ray_iris_adapter import make_iris_adapter
 from safety_diffusion.sampling.regions import regions_from_guide, regions_to_unit_box
 from safety_diffusion.sampling.safe_guide import (inflate_occupancy, search_safe_path,
                                                  simplify_path, smooth_path)
@@ -101,7 +101,7 @@ def run_pair(args, mid: int, traj: int, policy) -> dict:
     sample = load_sample(sample_path(args.cache_dir, mid, traj))
     blocked = np.asarray(sample.blocked)
     occupancy = np.asarray(sample.occupancy)
-    adapter = NeuralIRISAdapter(crop_m=2.0, patch_size=128, device="cpu")
+    adapter = make_iris_adapter(crop_m=2.0, patch_size=128, device="cpu")
 
     image = torch.as_tensor(occupancy.transpose(2, 0, 1)).unsqueeze(0).float()
     start = torch.tensor(np.asarray(sample.start)[None], dtype=torch.float32)
@@ -111,7 +111,9 @@ def run_pair(args, mid: int, traj: int, policy) -> dict:
 
     def provider(guide_unit: np.ndarray, device_name: str):
         guide = np.asarray(guide_unit[0], dtype=np.float64)
-        path_m, info = search_safe_path(blocked, guide, inflation_cells=args.inflation)
+        path_m, info = search_safe_path(blocked, guide, inflation_cells=args.inflation,
+                                        clearance_beta=args.clearance_beta,
+                                        alpha=args.alpha)
         # corner-cut the grid staircase, then drop the collinear points DP leaves behind
         smoothed = simplify_path(smooth_path(path_m, iterations=3), tolerance_m=0.05)
         seq, stations_m = regions_from_guide(smoothed - 5.0, blocked, adapter,
@@ -245,6 +247,10 @@ def main() -> int:
     parser.add_argument("--cache-dir", type=Path, default=ROOT / "outputs/sample_cache_160c")
     parser.add_argument("--side-checkpoint", type=Path, default=SIDE)
     parser.add_argument("--inflation", type=int, default=3)
+    parser.add_argument("--clearance-beta", type=float, default=0.0,
+                        help="obstacle-clearance weight of the guidance search; 0 disables it")
+    parser.add_argument("--alpha", type=float, default=0.0,
+                        help="goal-distance weight of the guidance search; 0 keeps only the field")
     parser.add_argument("--stations", type=int, default=80)
     parser.add_argument("--draw", type=int, default=0)
     parser.add_argument("--device", default="cuda")

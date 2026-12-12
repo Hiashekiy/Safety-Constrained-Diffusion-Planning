@@ -5,12 +5,12 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 from safety_diffusion.data import MazeDataset
 from safety_diffusion.geometry import vertices_from_halfspaces
-from safety_diffusion.sampling import NeuralIRISAdapter
+from safety_diffusion.sampling import make_iris_adapter
 from safety_diffusion.sampling.regions import regions_from_guide, regions_to_unit_box
 
 dataset = MazeDataset()
 blocked, traj_m, pair = dataset.sample(0, 0)
-adapter = NeuralIRISAdapter(crop_m=2.0, patch_size=128)
+adapter = make_iris_adapter(crop_m=2.0, patch_size=128)
 seq, _ = regions_from_guide(traj_m, blocked, adapter, stations=90, on_invalid="copy_previous")
 A, bias, centre, mask = regions_to_unit_box(seq)
 print("A", A.shape, "bias", bias.shape, "mask", mask.shape, mask.dtype)

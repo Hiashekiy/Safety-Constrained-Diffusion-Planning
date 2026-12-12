@@ -36,7 +36,7 @@ from safety_diffusion.gauge import diffusion_schedule, gauge_values, phase_table
 from safety_diffusion.gauge.mapping import MAX_AMPLIFICATION
 from safety_diffusion.geometry import vertices_from_halfspaces
 from safety_diffusion.models import GaugeDiPPERPolicy
-from safety_diffusion.sampling import NeuralIRISAdapter
+from safety_diffusion.sampling import make_iris_adapter
 from safety_diffusion.training import GaugeSampler
 
 CHECKPOINT = ROOT / "third_party/dipper/models/model_logg_epoch_5_batch_71999.pth"
@@ -181,7 +181,7 @@ def main() -> int:
 
     timesteps = [int(t) for t in args.timesteps.split(",") if t.strip()]
     dataset = MazeDataset()
-    adapter = NeuralIRISAdapter(crop_m=2.0, patch_size=128, device=args.device)
+    adapter = make_iris_adapter(crop_m=2.0, patch_size=128, device=args.device)
     policy = GaugeDiPPERPolicy.from_checkpoint(CHECKPOINT, device=args.device)
     policy.eval()
     policy.load_side_branch(args.side_checkpoint)

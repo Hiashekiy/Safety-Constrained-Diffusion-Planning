@@ -114,7 +114,8 @@ def test_region_centres_are_two_stage_chebyshev_centres(dataset, adapter):
     from safety_diffusion.data.gauge_dataset import build_gauge_sample
     from safety_diffusion.geometry.chebyshev import chebyshev_centre
 
-    sample = build_gauge_sample(0, 0, dataset=dataset, adapter=adapter)
+    sample = build_gauge_sample(0, 0, dataset=dataset, adapter=adapter,
+                               centre_rule="chebyshev_guide")
     stations = sample.stations_m / 5.0            # metres [-5, 5] -> unit box
     assert sample.diagnostics["centre_rule"] == "chebyshev_guide"
     assert sample.diagnostics["chebyshev_radius_min"] > 0.0
@@ -131,6 +132,23 @@ def test_region_centres_are_two_stage_chebyshev_centres(dataset, adapter):
     # every centre of the whole sequence keeps a strictly positive margin
     offsets = sample.bias - np.einsum("nmk,nk->nm", sample.A, sample.centre)
     assert float(offsets[sample.mask].min()) > 0.0
+
+
+def test_region_centres_default_to_the_area_centroid(dataset, adapter):
+    """The training sample builder takes the centroid of every polygon by default."""
+    from safety_diffusion.data.gauge_dataset import build_gauge_sample
+    from safety_diffusion.geometry.halfspaces import centroid, vertices_of_halfspaces
+
+    sample = build_gauge_sample(0, 0, dataset=dataset, adapter=adapter)
+    assert sample.diagnostics["centre_rule"] == "centroid"
+    assert sample.diagnostics["radius_kind"] == "centroid_margin"
+    for k in (0, 1, 2, 40, 157, 158):
+        edges = sample.mask[k]
+        expected = centroid(vertices_of_halfspaces(sample.A[k][edges], sample.bias[k][edges]))
+        assert np.allclose(sample.centre[k], expected, atol=1e-9)
+        offsets = sample.bias[k][edges] - sample.A[k][edges] @ expected
+        assert offsets.min() > 0.0
+    assert np.allclose(sample.centre[-1], sample.centre[-2])
 
 
 def _first_short_pair(dataset):

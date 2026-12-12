@@ -38,7 +38,7 @@ sys.path.insert(0, str(ROOT / "src"))
 from safety_diffusion.data.gauge_dataset import load_sample, save_sample
 from safety_diffusion.data.sample_cache import list_cached_samples
 from safety_diffusion.gauge.mapping import gauge_values
-from safety_diffusion.sampling import NeuralIRISAdapter
+from safety_diffusion.sampling import make_iris_adapter
 from safety_diffusion.sampling.regions import regions_from_guide, regions_to_unit_box
 from safety_diffusion.sampling.safe_guide import (
     DEFAULT_INFLATION_CELLS, map_m_to_unit, search_safe_path, simplify_path, smooth_path,
@@ -256,7 +256,7 @@ def main() -> int:
     print("base samples selected: %d (every %d, variants %d)"
           % (len(bases), args.every, args.variants), flush=True)
 
-    adapter = NeuralIRISAdapter(crop_m=2.0, patch_size=128, device="cpu")
+    adapter = make_iris_adapter(crop_m=2.0, patch_size=128, device="cpu")
     failures: Counter[str] = Counter()
     written = 0
     started = time.time()

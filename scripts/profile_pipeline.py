@@ -39,19 +39,19 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 import panel_server as ps                                       # noqa: E402
 import safety_diffusion.training.inference as inference          # noqa: E402
-from safety_diffusion.sampling import neural_iris_adapter        # noqa: E402
+from safety_diffusion.sampling import ray_iris_adapter, neural_iris_adapter        # noqa: E402
 from safety_diffusion.sampling import regions as sampling_regions  # noqa: E402
 
 # "plan" is what a planner needs on its own; "view" exists only because the
 # panel streams every step to a browser and must not be charged to the plan.
 STAGES = [
-    ("guidance_network", "引导阶段网络前向（20 次）", "plan"),
+    ("guidance_network", "引导阶段网络前向（每次一步）", "plan"),
     ("switch_search", "安全路径搜索（field-guided）", "plan"),
     ("switch_smooth", "路径平滑与抽稀", "plan"),
-    ("switch_iris", "Neural-IRIS 区域（80 站）", "plan"),
+    ("switch_iris", "IRIS 区域预测（默认 ray_iris，80 站）", "plan"),
     ("switch_chebyshev", "区域序列与中心计算（160 区，按 centre_rule）", "plan"),
     ("encode_obs", "地图/起终点条件编码", "plan"),
-    ("constrained_network", "约束阶段网络前向（80 次）", "plan"),
+    ("constrained_network", "约束阶段网络前向（每次一步）", "plan"),
     ("forward_map", "Gauge 正映射解码（每步 x_t 与 x0_hat）", "plan"),
     ("ddpm", "DDPM 后验更新（100 步，numpy）", "plan"),
     ("payload", "结果打包成 JSON（100 帧双点层 + 160 多边形）", "view"),
@@ -66,6 +66,7 @@ def main() -> int:
     parser.add_argument("--traj", type=int, default=14)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--runs", type=int, default=3, help="sequential single-sample runs")
+    parser.add_argument("--model", default=ps.DEFAULT_MODEL, help="panel model preset")
     args = parser.parse_args()
 
     sync = torch.cuda.synchronize if args.device == "cuda" else (lambda: None)
@@ -97,10 +98,12 @@ def main() -> int:
     if not core.ready:
         print("model load failed: %s" % core.error, file=sys.stderr)
         return 1
+    print("区域后端: %s（GAUGE_IRIS_BACKEND 可切换）" % type(core.adapter).__name__)
 
     # The sampler calls its own methods, so wrap the instance, and split the
     # policy call by the side flag to tell guidance steps from constrained ones.
-    policy = wrap(core.sampler, "_policy_noise", "policy_all")
+    sampler = core._sampler_for(args.model)
+    policy = wrap(sampler, "_policy_noise", "policy_all")
 
     def policy_split(sample, t, obs_cond, regions, gate, side):
         sync()
@@ -111,12 +114,12 @@ def main() -> int:
             time.perf_counter() - began)
         return out
 
-    core.sampler._policy_noise = policy_split
+    sampler._policy_noise = policy_split
     buckets.pop("policy_all", None)
     calls.pop("policy_all", None)
 
-    wrap(core.sampler, "_ddpm_step", "ddpm")
-    wrap(core.sampler.policy, "encode_obs", "encode_obs")
+    wrap(sampler, "_ddpm_step", "ddpm")
+    wrap(sampler.policy, "encode_obs", "encode_obs")
     wrap(core, "_payload", "payload")
     wrap(inference, "forward_map", "forward_map")
     wrap(ps, "search_safe_path", "switch_search")
@@ -125,6 +128,7 @@ def main() -> int:
     wrap(ps, "regions_from_guide_detailed", "switch_all")
     wrap(sampling_regions, "build_region_sequence", "switch_chebyshev")
     wrap(neural_iris_adapter.NeuralIRISAdapter, "infer", "switch_iris")
+    wrap(ray_iris_adapter.RayIRISAdapter, "infer", "switch_iris")
 
     traj = core.traj_payload(args.map, args.traj)
     start, goal = traj["start_unit"], traj["goal_unit"]
@@ -151,8 +155,8 @@ def main() -> int:
     for _ in range(max(1, args.runs)):
         sync()
         began = time.perf_counter()
-        core.sampler.sample(image=image, start=start_t, goal=goal_t,
-                            region_provider=bare_provider, seed=args.seed, record_steps=False)
+        sampler.sample(image=image, start=start_t, goal=goal_t,
+                       region_provider=bare_provider, seed=args.seed, record_steps=False)
         sync()
         bare.append(time.perf_counter() - began)
 
@@ -162,7 +166,7 @@ def main() -> int:
         calls.clear()
         sync()
         began = time.perf_counter()
-        payload = core.sample(args.map, start, goal, args.seed)
+        payload = core.sample(args.map, start, goal, args.seed, model=args.model)
         sync()
         runs.append({"total": time.perf_counter() - began,
                      "buckets": dict(buckets), "calls": dict(calls)})

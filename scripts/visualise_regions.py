@@ -36,7 +36,7 @@ sys.path.insert(0, str(ROOT / "src"))
 from safety_diffusion.data import MazeDataset
 from safety_diffusion.data.gauge_dataset import build_gauge_sample
 from safety_diffusion.geometry.halfspaces import halfspaces_from_vertices, vertices_from_halfspaces
-from safety_diffusion.sampling import NeuralIRISAdapter
+from safety_diffusion.sampling import make_iris_adapter
 
 RESOLUTION_M = 0.1
 MAP_SIZE_M = 10.0
@@ -324,7 +324,7 @@ def main() -> int:
         span = (lo, hi)
 
     dataset = MazeDataset()
-    adapter = NeuralIRISAdapter(crop_m=2.0, patch_size=128, device=args.device)
+    adapter = make_iris_adapter(crop_m=2.0, patch_size=128, device=args.device)
     report = {"samples": [], "skipped": []}
     for spec in args.maps.split(","):
         if not spec.strip():

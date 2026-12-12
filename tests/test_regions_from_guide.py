@@ -80,7 +80,7 @@ def test_detailed_sequence_stays_verifiable():
     seq, _, _ = regions_from_guide_detailed(_guide(), blocked, StubAdapter(),
                                             on_invalid="copy_previous")
     assert seq.valid
-    assert seq.diagnostics["centre_rule"] == "chebyshev_guide"
+    assert seq.diagnostics["centre_rule"] == "centroid"
     assert seq.diagnostics["copied_regions"] == 0
 
 def test_the_centroid_rule_uses_the_area_centroid_and_its_margin():

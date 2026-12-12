@@ -23,7 +23,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from safety_diffusion.data import MazeDataset
-from safety_diffusion.sampling import NeuralIRISAdapter
+from safety_diffusion.sampling import make_iris_adapter
 from safety_diffusion.training import TrainConfig, train
 
 CHECKPOINT = ROOT / "third_party/dipper/models/model_logg_epoch_5_batch_71999.pth"
@@ -73,7 +73,7 @@ def main() -> int:
         summary = train(config)
     else:
         summary = train(config, dataset=MazeDataset(),
-                        adapter=NeuralIRISAdapter(crop_m=2.0, patch_size=128, device="cpu"))
+                        adapter=make_iris_adapter(crop_m=2.0, patch_size=128, device="cpu"))
 
     print("samples kept %d, rejected %d" % (summary["samples"], len(summary["rejected"])))
     print("device %s, epochs %s, steps %d (%d per epoch)"

@@ -28,11 +28,15 @@ $env:PYTHONPATH="src"; & "E:\CondaEnvData\envs\GGMPC\python.exe" scripts\panel_s
 
 `run_panel.bat [port] [device]` 默认 `8765 cuda`，解释器可用环境变量 `GGMPC_PYTHON` 覆盖；设 `PANEL_NO_BROWSER=1` 则不自动开浏览器。同一端口只允许一个实例，第二个会直接退出报错。
 
-面板的「区域中心」默认用训练和评测的 Chebyshev 口径，也可以选择面积质心做对照。在「生成 → 模型」中可以选择加速版（2+8，默认）或标准版（20+80）。每个模型使用自己的固定时间表。勾上「显示区域中心」可以查看这些参考点。
+面板的「区域中心」默认用训练和评测的面积质心口径，也可以选择两阶段 Chebyshev 做对照。在「生成 → 模型」中可以选择加速版（2+8，默认）或标准版（20+80）。每个模型使用自己的固定时间表。勾上「显示区域中心」可以查看这些参考点。
+
+模型菜单还提供「质心重训 · 约束不加噪」（20+80）：加载 `outputs/gauge_train_160c_centroid_s0p1/gauge_side_branch.pt`，约束阶段不逐步注入后验噪声。面板仍使用安全引导搜索构造区域，与 `eval_hard.py` 直接根据引导构造区域的评测流程不同。
+
+「质心蒸馏加速版」（2+8）加载 `outputs/distill_centroid_no_noise/run100/full_state.pt`，使用两步蒸馏引导和八步约束采样；学生和蒸馏教师的约束阶段均不逐步加噪。
 
 生成后会自动播放一遍扩散过程：每帧画两个点层，实心是这一步的干净预测 $\hat{x}_0$，空心环是进入这一步的噪声样本 $x_t$。噪声样本从 $t=99$（引导阶段，纯噪声，与预测平均相差 9.9 m）一直画到 $t=0$，约束开始之前同样在画；帧信息栏给出调度噪声 $\sqrt{1-\bar\alpha_t}$ 与当前帧到最终轨迹的平均偏差。由于约束阶段在切换时就已收敛到 0.2 m 以内、之后每步只精修几毫米，「偏差放大 ×10/×50」可以把这一过程按比例拉开展示（×1 为真实位置）。
 
-面板一次采样约 2 秒（RTX 4070）。起终点可以直接点地图，也可以按 `--map` 对应的数据集轨迹前 160 点窗口的首尾快速填入。凸区域由采样器自己的引导经 field-guided 搜索得到，与上面的主入口同一条链路；因此任意起终点都可用，不依赖带标签轨迹。后端与前端共用 `scripts/panel_server.py` 顶部 docstring 里的 JSON 契约。
+面板一次采样在 RTX 4070 上约 0.15 秒（加速版，含每步动画数据；纯规划 0.11 秒），标准版约 0.95 秒。分阶段实测见「复现结果 → 单次生成耗时」。起终点可以直接点地图，也可以按 `--map` 对应的数据集轨迹前 160 点窗口的首尾快速填入。凸区域由采样器自己的引导经 field-guided 搜索得到，与上面的主入口同一条链路；因此任意起终点都可用，不依赖带标签轨迹。后端与前端共用 `scripts/panel_server.py` 顶部 docstring 里的 JSON 契约。
 
 本节以下的内容记录工程结构与早期实验，其中 180 点 / 90 站点 / 776,640 参数等数字属于旧口径，以主方案文档为准。
 
@@ -110,6 +114,18 @@ Safety-Constrained Diffusion Planning/
 2. **模型**：基础模型是 DiPPeR 的原始权重，代码在仓库 `dipper/`，本目录只记录调用契约，见 `src/safety_diffusion/models/README.md`。
 3. **数据**：`data/traj_map_pairing.csv` 修正「文件名里的地图号不等于轨迹实际规划的那张图」的配对问题；`src/safety_diffusion/data/traj_map.py` 是判定逻辑。训练样本取轨迹上**连续 160 个点**（`gauge_dataset.trajectory_window`，保留数据集约 0.05 m 的原始步长，与官方 `action_horizon=160` 一致）；点数不足 160 的轨迹直接拒绝，不做重采样。
 
+## 可安装的规划包
+
+仓库根目录的 `gauge_planner-0.1.0-py3-none-any.whl` 是独立的 Python 包：输入占据地图、起点、终点，输出 160 点轨迹与 160 个凸多边形走廊。源码在 `packages/gauge_planner/`，包含 DiPPeR、Neural-IRIS、field-guided search 与 Gauge 采样的精简副本，只把四个权重文件留作外部依赖。
+
+```powershell
+pip install gauge_planner-0.1.0-py3-none-any.whl
+gauge-planner doctor
+gauge-planner plan --map data\data_20230908-113959_10k_maps_100_traj\maze_occu_200.png --start -3.49 1.05 --goal -0.49 -3.30 --out outputs\plan_maze200
+```
+
+输出目录含 `trajectory.npy/csv`、`waypoints.csv`（0.2 m 弧长降采样，给飞控）、`corridor.json`、`corridor.geojson`、`plan.json` 与 `preview.png`。详见 `packages/gauge_planner/README.md`。重新打包：`python packages\gauge_planner\build_dist.py --out .`。
+
 ## 目录内的第三方代码
 
 | 内容 | 位置 | 体量 |
@@ -152,11 +168,35 @@ Neural-IRIS 是上游副本；`third_party/dipper/` 是本项目对上游 DiPPeR
 
 判定口径：轨迹按 2 cm 密采样，未覆盖连续段超过 5 cm 才记一段断裂；相邻交集取 shapely 真实二维多边形相交面积。
 
+### 单次生成耗时
+
+单条轨迹、batch 1、顺序执行（RTX 4070 空闲，`maze_233` 轨迹 14，种子 0，加速版 2+8 调度）：
+
+| 阶段 | 耗时 |
+|---|---|
+| 约束阶段网络前向（8 次） | 59.5 ms |
+| IRIS 区域预测（ray_iris，80 站，含 80 次裁剪） | 29.9 ms |
+| 引导阶段网络前向（2 次） | 12.3 ms |
+| 区域序列与中心计算（160 区） | 5.8 ms |
+| 安全路径搜索 + 平滑 + 条件编码 | 5.8 ms |
+| 正映射解码、调度、杂项 | 4.0 ms |
+| 合计（纯规划） | 约 0.11 s |
+
+面板还要额外付约 29 ms 的每步动画记录与 124 KB JSON 打包，这部分只服务可视化，规划本身不需要。标准版（20+80）的约束阶段是 80 次前向，纯规划约 0.75 s。
+
+复现命令（`--runs` 是参与稳定值统计的样本数，首轮含约 0.5 s 预热）：
+
+```powershell
+$env:PYTHONPATH="src"; & "E:\CondaEnvData\envs\GGMPC\python.exe" scripts\profile_pipeline.py --device cuda --runs 5 --model accelerated
+```
+
+区域构建走批量实现：80 站一次裁剪、一次 ray_iris 前向、一次解码，160 区一次装配，没有逐站或逐区的 Python 循环。批量路径不覆盖的情况（区域不可用、`centre_rule="adapter"`、Chebyshev 规则）会自动退回原来的逐区实现；两条路径在 7 组真实数据上逐位相同，`tests/test_batch_geometry.py` 守着这个等价性。
+
 ## Gauge 条件扩散
 
 按 `docs/DiPPeR_Gauge_完整算法设计方案_V7_Gauge条件移入网络设计.md` 实现，分三层：
 
-1. **几何层**：`sampling/regions.py` 把引导轨迹变成 $80$ 个均匀站点、每站点一个 Neural-IRIS 凸区域，再按 $A_1,O_1,A_2,\dots,O_{79},A_{80}$ 排成 $160$ 个区域，末端复制 $A_{80}$；`geometry/regions.py` 负责中心规则与有效性检查：原始区域与交集统一用 `geometry/chebyshev.py` 的**两阶段 Chebyshev 中心**——先解 $\max_{c,r} r$ s.t. $a_{ij}^{\top}c+r\le b_{ij}$ 得最大内接圆半径 $r_i^*$，再在 $C_i^*=\{c:a_{ij}^{\top}c+r_i^*\le b_{ij}\}$ 中取离引导点 $q_i$ 最近的点（原始区域 $q_i$ 是自身站点，交集是相邻两站点中点）。多边形本身不变，只有 Gauge 映射的参考点移动。
+1. **几何层**：`sampling/regions.py` 把引导轨迹变成 $80$ 个均匀站点、每站点一个 Neural-IRIS 凸区域，再按 $A_1,O_1,A_2,\dots,O_{79},A_{80}$ 排成 $160$ 个区域，末端复制 $A_{80}$；`geometry/regions.py` 负责中心规则与有效性检查：原始区域与交集统一用**多边形面积质心**作 Gauge 中心（`geometry/halfspaces.py` 的 `centroid`，`centre_rule` 默认 `"centroid"`）。V1 的**两阶段 Chebyshev 中心**仍可用 `centre_rule="chebyshev_guide"` 显式选择——先解 $\max_{c,r} r$ s.t. $a_{ij}^{\top}c+r\le b_{ij}$ 得最大内接圆半径 $r_i^*$，再在 $C_i^*=\{c:a_{ij}^{\top}c+r_i^*\le b_{ij}\}$ 中取离引导点 $q_i$ 最近的点（原始区域 $q_i$ 是自身站点，交集是相邻两站点中点）。两种规则都不改多边形，只有 Gauge 映射的参考点移动。
 2. **Gauge 层**：`gauge/mapping.py` 计算 $g_{i}(v)=\max_j a_{ij}^{\top}v/d_{ij}$、正映射 $F_{P_i,\lambda}$ 与逆映射 $F^{-1}_{P_i,\lambda}$；`gauge/schedule.py` 给出两阶段调度：前 $20$ 个反向步（$t=99\to80$）无约束，$\lambda=+\infty$、$m_P=0$；后 $80$ 步（$t=79\to0$）固定 $\lambda=1$、$m_P=1$。
 3. **网络层**：`models/polygon_encoder.py` 把每个区域的半空间压成 $128$ 维 token，`models/film.py` 在 $5$ 个尺度上做 Polygon-FiLM，`models/gauge_policy.py` 用 forward hook 改既有特征输出，调制头零初始化。尺度固定为 $\lambda=1$，因此没有 Gauge Scale Encoder，也没有时变融合模块。
 
@@ -188,6 +228,6 @@ Neural-IRIS 是上游副本；`third_party/dipper/` 是本项目对上游 DiPPeR
 ## 已知问题
 
 - **坐标约定**：`NeuralIRISAdapter.patch` 用 `(origin + coords) / resolution_m` 索引地图，即假定地图左下角在 $(0,0)$。而数据集轨迹是 $[-5,5]^2$ 的世界坐标，必须先加 $5$ m 再传进去。直接传世界坐标会静默裁到地图外的错误区域，实测 maze_0 覆盖率掉到 $82.01\%$、4 段断裂；加上偏移后四条配对样本都是 $100.00\%$。这是调用侧约定，不是模型问题。
-- **椭圆中心偏移**：$2$ m 裁片下，预测椭圆中心相对片中心的中位偏差约 20 像素（$0.32$ m）；训练尺度是 $0.25$ m/像素，同样的偏差只对应 2.5 像素。`generate_safe_region` 以预测中心为种子构造半空间，所以多边形围绕预测中心展开。四条样本实测 90 个站点全部落在各自区域内（`station_covered` 均值 $1.00$）。Gauge 中心已不再使用这个偏移中心，改用两阶段 Chebyshev 中心（`centre_rule="chebyshev_guide"`）。在现有 3252 条缓存样本上只换中心点实测：中心序列抖动均值从旧规则（椭圆中心/交集质心）的 $0.081\ \mathrm{m}$ 升到 $0.232\ \mathrm{m}$（3252/3252 条全部变大，GT 自身 $0.004\ \mathrm{m}$），单点放大上限均值 $5.85\to5.59$、中位 $2.09\to2.15$，GT 的 $g$ 最大值均值 $0.557\to0.578$。第二阶段在这些样本上几乎不生效：517,068 个区域里只有 6 个被第二阶段移动，3247 条样本的最大内接圆圆心处处唯一，引导点 $q_i$ 实际不起作用。
+- **椭圆中心偏移**：$2$ m 裁片下，预测椭圆中心相对片中心的中位偏差约 20 像素（$0.32$ m）；训练尺度是 $0.25$ m/像素，同样的偏差只对应 2.5 像素。`generate_safe_region` 以预测中心为种子构造半空间，所以多边形围绕预测中心展开。四条样本实测 90 个站点全部落在各自区域内（`station_covered` 均值 $1.00$）。Gauge 中心不使用这个偏移中心：默认取多边形面积质心，两阶段 Chebyshev 中心仍可显式选择。下面这组实测是 3252 条缓存样本上 Chebyshev 口径与更早的椭圆中心/交集质心口径的对照（质心口径的全量缓存重训结果见 `docs/主方案_安全引导Gauge扩散规划.md` 第 4 节）：中心序列抖动均值从旧规则（椭圆中心/交集质心）的 $0.081\ \mathrm{m}$ 升到 $0.232\ \mathrm{m}$（3252/3252 条全部变大，GT 自身 $0.004\ \mathrm{m}$），单点放大上限均值 $5.85\to5.59$、中位 $2.09\to2.15$，GT 的 $g$ 最大值均值 $0.557\to0.578$。第二阶段在这些样本上几乎不生效：517,068 个区域里只有 6 个被第二阶段移动，3247 条样本的最大内接圆圆心处处唯一，引导点 $q_i$ 实际不起作用。
 - **逆映射的数值护栏**：$F^{-1}$ 只在 $g<\lambda$ 上有定义，靠近边界时放大系数趋于无穷。`gauge/mapping.py` 的 `MAX_AMPLIFICATION=1e3` 把放大倍数超过该值或越出定义域的点原样保留，并计入 `invalid_points`（未训练的端到端演示里约 $4.5\%$ 的点命中）。训练数据用 GT 时不会触发。
 - **引导轨迹的区域修复**：引导轨迹不保证无碰撞。实测 maze_0 有 $6/90$ 个站点落在墙格（先 snap 到最近自由格），另有 $10$ 个区域或交集无效（相邻区域不相交、预测椭圆中心跑出 $2$ m 裁片），`on_invalid="copy_previous"` 把它们替换成最近的有效邻居并记入 `copied_regions`；`on_invalid="raise"` 仍是默认，训练数据可用它筛样本。

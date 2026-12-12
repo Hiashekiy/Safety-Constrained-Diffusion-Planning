@@ -23,7 +23,7 @@ from safety_diffusion.data import MazeDataset
 from safety_diffusion.data.traj_map import wall_hits
 from safety_diffusion.gauge import diffusion_schedule, gauge_values, phase_table
 from safety_diffusion.models import GaugeDiPPERPolicy
-from safety_diffusion.sampling import NeuralIRISAdapter
+from safety_diffusion.sampling import make_iris_adapter
 from safety_diffusion.sampling.neural_iris_adapter import NeuralIRISError
 from safety_diffusion.geometry.regions import RegionValidityError
 from safety_diffusion.sampling.regions import regions_from_guide, regions_to_unit_box
@@ -129,7 +129,7 @@ def main() -> int:
               % (pair[3], int(pair[2]), int(pair[0])))
         return 1
 
-    adapter = NeuralIRISAdapter(crop_m=2.0, patch_size=128, device=device)
+    adapter = make_iris_adapter(crop_m=2.0, patch_size=128, device=device)
     policy = GaugeDiPPERPolicy.from_checkpoint(CHECKPOINT, device=device)
     policy.eval()
     if args.side_checkpoint is not None:

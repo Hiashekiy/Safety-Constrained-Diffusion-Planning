@@ -38,7 +38,7 @@ from safety_diffusion.data.sample_cache import (
 )
 from safety_diffusion.gauge import phase_table
 from safety_diffusion.geometry.regions import RegionValidityError
-from safety_diffusion.sampling import NeuralIRISAdapter
+from safety_diffusion.sampling import make_iris_adapter
 from safety_diffusion.sampling.neural_iris_adapter import NeuralIRISError
 
 PAIRING_CSV = ROOT / "data" / "traj_map_pairing.csv"
@@ -84,6 +84,8 @@ def main() -> int:
     parser.add_argument("--pairs-csv", type=Path, default=PAIRING_CSV,
                         help="pairing table to read the (map, trajectory) pairs from")
     parser.add_argument("--progress-every", type=int, default=50)
+    parser.add_argument("--centre-rule", choices=("centroid", "chebyshev_guide"), default=None,
+                        help="Gauge centre rule; the default is the library default (area centroid)")
     args = parser.parse_args()
 
     if args.resume and args.cache_dir is None:
@@ -91,7 +93,7 @@ def main() -> int:
 
     pairs = read_pairs(args.limit, args.pairs_csv)
     dataset = MazeDataset()
-    adapter = NeuralIRISAdapter(crop_m=2.0, patch_size=128, device="cpu")
+    adapter = make_iris_adapter(crop_m=2.0, patch_size=128, device="cpu")
 
     previous = read_meta(args.cache_dir) if (args.cache_dir is not None and args.resume) else {}
     known_rejected = {(int(entry["mid"]), int(entry["traj"])): entry
@@ -146,6 +148,7 @@ def main() -> int:
             return
         meta = {
             "complete": complete,
+            "centre_rule": "centroid" if args.centre_rule is None else args.centre_rule,
             "schedule": phase_table(),
             "samples": kept,
             "pairs": kept_pairs,
@@ -174,7 +177,8 @@ def main() -> int:
             continue
 
         try:
-            sample = build_gauge_sample(mid, k, dataset=dataset, adapter=adapter)
+            sample = build_gauge_sample(mid, k, dataset=dataset, adapter=adapter,
+                                        centre_rule=args.centre_rule)
         except TrajectoryTooShortError as exc:
             reasons["trajectory_too_short"] += 1
             rejected.append({"mid": mid, "traj": k, "reason": "trajectory_too_short",

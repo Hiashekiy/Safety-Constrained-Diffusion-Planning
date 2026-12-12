@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools>=64", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gauge-planner"
+version = "0.1.0"
+description = "Gauge-constrained convex-corridor diffusion planner: occupancy map plus start and goal in, trajectory plus convex corridor out"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+  "numpy>=1.24",
+  "scipy>=1.10",
+  "torch>=2.0",
+  "matplotlib>=3.6",
+  "shapely>=2.0",
+  "pillow>=9.0",
+]
+
+[project.optional-dependencies]
+opencv = ["opencv-python-headless>=4.8"]
+
+[project.scripts]
+gauge-planner = "gauge_planner.cli:main"
+
+[tool.setuptools]
+include-package-data = true
+
+[tool.setuptools.packages.find]
+include = ["gauge_planner*"]
+
+[tool.setuptools.package-data]
+gauge_planner = [
+  "_vendor/third_party/dipper/src/dipper/*.py",
+  "_vendor/third_party/Neural-IRIS/src/*.py",
+  "_vendor/third_party/Neural-IRIS/src/neural_iris/*.py",
+  "_vendor/third_party/field-guided-search/src/field_guided_search/*.py",
+]
