@@ -30,26 +30,22 @@ def test_panel_speed_limit():
         session.set_speed(10.1)
 
 
-def test_live():
+def test_live_adopts_each_candidate():
     session = panel.LiveSession(panel.PanelCore(), .4, .1, 30)
     session._prepare()
     controller = session._controller
-    assert isinstance(controller, MPCCController)
-    session._goal_m = np.array([1., 0.])
-    for i, start in enumerate([0., .1, 10.]):
+    session._goal_m = np.array([12., 0.])
+    for i, start in enumerate([0., .1]):
         session._candidate = (panel.plan_update(plan(start), .1, i),
                               {"regions": [i]}, [start, 0.], [start+1, 0.])
         session._tick()
-        if i == 0:
-            session.set_speed(.6)
-            for _ in range(6):
-                session._tick()
         assert session._controller is controller
         assert session._regions_version == min(i+1, 2)
-    session._tick()
-    assert session._holding and session._regions == [1]
-    assert session._controller.last_debug.command == "HOVER"
-    assert session._log[-1]["adopted"] is False
+        assert session._pending is None
+        snap = session.snapshot()
+        assert snap["mode"] == "TRACKING" and snap["switch"] is None
+        assert snap["status"] == "跟踪中"
+    assert [entry["adopted"] for entry in session._log] == [True, True]
 
 
 def test_replay():
@@ -62,22 +58,34 @@ def test_replay():
     assert np.linalg.norm(np.array(result["trail"][-1]) - [1., 0.]) < .15
 
 
-def test_live_transition_overlay():
-    from scripts.validate_mpcc_offline import _corridor
+def test_live_braking_overlay_and_stop_adoption():
+    from scripts.validate_mpcc_offline import _arc_points, _corridor
     session = panel.LiveSession(panel.PanelCore(), 2., .1, 30)
     session._prepare()
-    session._velocity[:] = [2., 0.]
-    session._goal_m = np.array([.8, 6.])
-    for k in range(65):
-        if k in (0, 4):
-            points = np.array([[0., 0.], [12., 0.]]) if not k else np.array([[.8, 0.], [.8, 6.]])
-            request = panel.ControlRequest(panel.Command.UPDATE, points, _corridor(points, 3. if not k else .55), k)
-            session._candidate = (request, {"regions": [k]}, points[0], points[-1])
+    session._position[:] = np.array([.8, 0.])
+    session._velocity[:] = np.array([2., 0.])
+    session._goal_m = np.array([2.2, 20.])
+    straight = _arc_points([(0., 0.), (12., 0.)])
+    first = panel.ControlRequest(panel.Command.UPDATE, straight, _corridor(straight, 3.), 1)
+    session._candidate = (first, {"regions": [1]}, np.array([0., 0.]), np.array([12., 0.]))
+    session._tick()
+    assert session.snapshot()["mode"] == "TRACKING"
+    turn = _arc_points([(2., 0.), (2., 6.)])
+    second = panel.ControlRequest(panel.Command.UPDATE, turn, _corridor(turn, .55), 2)
+    session._candidate = (second, {"regions": [2]}, turn[0], turn[-1])
+    session._tick()
+    snap = session.snapshot()
+    assert snap["mode"] == "BRAKING" and snap["stopping_for_update"] is True
+    assert snap["switch"] is not None and snap["switch"]["cause"]
+    assert "沿旧轨迹制动" in snap["status"]
+    assert session._pending is not None and snap["regions_version"] == 1
+    for _ in range(60):
         session._tick()
         snap = session.snapshot()
-        if k == 4:
-            assert 30 <= snap["transition_steps"] <= 60
-            assert snap["transition"]["switch"] is not None
-            assert snap["transition"]["join"] == snap["prediction"][-1]
-            assert "过渡" in snap["status"]
-    assert snap["transition"] is None and snap["status"] == "跟踪中"
+        if session._pending is None:
+            break
+    assert session._pending is None
+    assert snap["status"] == "跟踪中" and snap["switch"] is None
+    assert snap["regions_version"] == 2
+    assert any("停稳后接入" in entry["reason"] for entry in session._log)
+    assert session._position[0] > 1.4

@@ -188,13 +188,16 @@ def control_step(controller, position, velocity, yaw, request):
     return result
 
 
-def transition_overlay(debug):
-    """Predicted old/new switch and terminal position, before display decimation."""
-    if not debug.transitioning:
+def switch_overlay(debug):
+    """Where a switch is stopping, before display decimation."""
+    if debug.mode != "BRAKING":
         return None
     xy = debug.predicted_positions.T.round(4)
-    return {"switch": xy[debug.previous_intervals].tolist() if debug.previous_intervals else None,
-            "join": xy[-1].tolist(), "cause": debug.direct_failure}
+    return {"stop": xy[-1].tolist(), "cause": debug.direct_reject_reason,
+            "left": None if debug.remaining_old_path_length is None
+            else round(float(debug.remaining_old_path_length), 3),
+            "need": None if debug.estimated_stopping_distance is None
+            else round(float(debug.estimated_stopping_distance), 3)}
 
 
 def advance(position, velocity, yaw, result, cfg):
@@ -499,8 +502,9 @@ class PanelCore:
         corridor_used = []
         holding = False
         failed_steps = 0
-        deferred = None
+        pending = None
         stopping = False
+        replan_requests = set()
         replan_interval = float(REPLAN_INTERVAL_DEFAULT if replan_s is None else replan_s)
         next_replan = replan_interval
         swaps = []
@@ -543,29 +547,32 @@ class PanelCore:
             result = control_step(controller, position, velocity, yaw, request)
             solves.append(time.perf_counter() - started)
             debug = result.debug
-            stopping = debug.stopping_for_update
-            if stopping:
-                if update is not None:
-                    deferred, update = update, None
-                holding = False
-            elif debug.retried_from_stop:
-                update, deferred = deferred, None
-                holding = not result.success
+            stopping = debug.mode == "BRAKING"
+            attempt = update
             if update is not None:
-                if not result.success:
+                update = None
+                if not result.success and debug.pending_path_id == attempt.trajectory_id:
+                    # The controller brakes, stops and retries the trajectory once (5.1).
+                    pending, attempt = attempt, None
+                    replan_warnings.append(f"换路未接入，先沿旧轨迹停稳 {result.reason}")
+                elif not result.success:
+                    attempt = None
                     if not index:
                         raise ValueError(f"MPCC 拒绝初始路径 {result.reason} {debug.detail}")
-                    replan_warnings.append(f"换路失败，制动保持 {result.reason}")
-                    holding = True
-                elif index:
-                    path = Polyline(update.trajectory)
-                    holding = False
-                    swapped = 1
-                    latest_regions = payload.get("regions")
-                    swaps.append({"step": index, "p": position.round(4).tolist(),
-                                  "s": round(debug.measured_progress, 4),
-                                  "points": len(update.trajectory)})
-                update = None
+                    replan_warnings.append(f"换路被拒绝 {result.reason}")
+            if pending is not None and result.success and debug.active_path_id == pending.trajectory_id:
+                attempt, pending = pending, None
+            if attempt is not None and index:
+                path = Polyline(attempt.trajectory)
+                holding = False
+                swapped = 1
+                latest_regions = payload.get("regions")
+                swaps.append({"step": index, "p": position.round(4).tolist(),
+                              "s": round(debug.measured_progress, 4),
+                              "points": len(attempt.trajectory)})
+            if result.replan_request is not None and result.replan_request.request_id not in replan_requests:
+                replan_requests.add(result.replan_request.request_id)
+                replan_warnings.append(f"控制器停稳后请求重新规划 {result.replan_request.reason}")
             progress = debug.measured_progress
             error = contour_error(path, position, progress)
             contours.append(error)
@@ -584,15 +591,17 @@ class PanelCore:
                           "a": float(debug.predicted_states[7, 1]) if debug.virtual_progress is not None else 0.,
                           "w": swapped, "reason": result.reason,
                           "stopping": stopping, "retried": debug.retried_from_stop,
-                          "transition_steps": debug.transition_steps, "transition": transition_overlay(debug),
-                          "pred": debug.predicted_positions[:, ::1 if debug.transitioning else 2].T.round(4).tolist()})
+                          "mode": debug.mode, "hold": debug.hold_reason,
+                          "switch": switch_overlay(debug),
+                          "pred": debug.predicted_positions[:, ::1 if debug.mode != "TRACKING" else 2].T.round(4).tolist()})
             if stopping:
                 continue
-            failed_steps = 0 if result.success else failed_steps + 1
+            busy = debug.mode == "REPLANNING"
+            failed_steps = 0 if result.success or busy else failed_steps + 1
             if failed_steps >= config.goal_confirm_steps and np.linalg.norm(velocity) < .01:
                 replan_warnings.append(f"无法继续跟踪 {result.reason} {debug.detail}")
                 break
-            if result.finished or (holding and np.linalg.norm(velocity) < .01):
+            if result.finished or (busy and np.linalg.norm(velocity) < .01):
                 break
         contours = np.asarray(contours)
         clearance_trace = np.asarray(clearances if clearances else [np.inf])
@@ -612,6 +621,8 @@ class PanelCore:
                                       "constraint_off_fraction": round(
                                           float(1.0 - np.mean(corridor_used)) if corridor_used else 0.0, 4),
                                       "replans": len(swaps),
+                                      "replan_requests": len(replan_requests),
+                                      "modes": sorted({step["mode"] for step in steps}),
                                       "swap_jump_max_mps": round(float(max(jumps)), 4) if jumps else 0.0,
                                       "replan_warnings": replan_warnings,
                                       "replan_goal_m": (None if replan_goal is None
@@ -821,8 +832,11 @@ class LiveSession:
         self._holding = False
         self._generation = 0
         self._reason = None
-        self._transition_steps = 0
-        self._transition = None
+        self._switch = None
+        self._mode = "TRACKING"
+        self._hold_reason = None
+        self._pending = None
+        self._replan_request = None
         self._lock = threading.RLock()
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
@@ -1019,6 +1033,7 @@ class LiveSession:
         candidate, self._candidate = self._candidate, None
         if candidate is None and self._path is None and not self._holding:
             return
+        start = goal = payload = None
         if candidate is not None:
             self._deferred = None
             request, payload, start, goal = candidate
@@ -1030,66 +1045,88 @@ class LiveSession:
             if candidate:
                 self._record(start, goal, payload, False, str(exc))
             self._prediction = []
-            self._transition = None
-            self._transition_steps = 0
+            self._switch = None
             self._reason = self._controller.last_debug.reason
             raise
         debug = result.debug
         self._reason = result.reason
-        self._transition_steps = debug.transition_steps
-        self._transition = transition_overlay(debug)
-        self._stopping = debug.stopping_for_update
-        if self._stopping:
-            if candidate:
-                self._deferred, candidate = candidate, None
-            self._holding = False
-            self._status = f"换路制动中，等待停稳 {debug.stopped_cycles}/{self._config.goal_confirm_steps}"
-        elif debug.retried_from_stop:
-            candidate, self._deferred = self._deferred, None
-            self._holding = not result.success
-            if candidate:
-                request, payload, start, goal = candidate
-            self._status = "跟踪中" if result.success else f"停稳后接入失败，保持悬停 {result.reason}"
-        if candidate:
-            self._record(start, goal, payload, result.success,
-                         "停稳后接入" if debug.retried_from_stop and result.success else
-                         f"过渡接入 {debug.direct_failure}" if debug.transitioning else
-                         ("" if result.success else result.reason))
-            self._holding = not result.success
-            if result.success:
-                self._path = Polyline(request.trajectory)
-                self._path_length = self._path.length
-                self._regions = payload.get("regions")
-                self._regions_version += 1
-                self._replans += 1
-                self._swaps.append({"step": self._ticks, "p": self._position.round(4).tolist(),
-                                    "s": round(debug.measured_progress, 4)})
-                self._status = "跟踪中"
-            elif not debug.retried_from_stop:
-                self._status = f"拒绝路径，制动保持 {result.reason} {debug.detail}"
+        self._mode, self._hold_reason = result.mode, debug.hold_reason
+        self._switch = switch_overlay(debug)
+        self._stopping = debug.mode == "BRAKING"
+        if candidate is not None and not result.success:
+            if debug.pending_path_id == request.trajectory_id:
+                # The controller owns this switch now: it brakes, stops, retries once.
+                self._pending = candidate
+            self._record(start, goal, payload, False, f"{result.reason} {debug.detail}".strip())
+        if (self._pending is not None and result.success
+                and debug.active_path_id == self._pending[0].trajectory_id):
+            update, payload, start, goal = self._pending
+            self._pending = None
+            self._adopt(update, payload, debug)
+            self._record(start, goal, payload, True, "停稳后接入")
+        elif candidate is not None and result.success:
+            update = candidate[0]
+            self._adopt(update, payload, debug)
+            self._record(start, goal, payload, True, "")
+        if result.replan_request is not None:
+            self._ask_replan(result.replan_request)
+        self._status = self._status_text(result, debug)
         if self._path is not None:
             self._progress = debug.measured_progress
             self._contours.append(contour_error(self._path, self._position, self._progress))
-        self._prediction = debug.predicted_positions[:, ::1 if debug.transitioning else 2].T.round(4).tolist()
+        stride = 1 if debug.mode != "TRACKING" else 2
+        self._prediction = debug.predicted_positions[:, ::stride].T.round(4).tolist()
         self._position, self._velocity, self._yaw = advance(
             self._position, self._velocity, self._yaw, result, self._config)
         self._trail.append(self._position.round(4).tolist())
         self._ticks += 1
-        if self._holding or self._stopping or self._status == "规划中":
+
+    def _adopt(self, update, payload, debug) -> None:
+        """Take the accepted trajectory as the one the live session follows."""
+        self._path = Polyline(update.trajectory)
+        self._path_length = self._path.length
+        self._regions = payload.get("regions")
+        self._regions_version += 1
+        self._replans += 1
+        self._holding = False
+        self._swaps.append({"step": self._ticks, "p": self._position.round(4).tolist(),
+                            "s": round(debug.measured_progress, 4)})
+
+    def _ask_replan(self, event) -> None:
+        """The controller stopped and asks for a new trajectory from rest (section 6)."""
+        if event.request_id == self._replan_request:
             return
-        if not result.success:
-            self._status = f"制动中 {result.reason}"
-        elif debug.transitioning:
-            self._status = f"换路过渡中，剩余 {debug.transition_steps - 1} 拍"
-        elif result.finished:
-            miss = float(np.linalg.norm(self._position - self._goal_m))
-            if miss > 0.5:
-                self._status = f"路径已走完，距目标 {miss:.2f} m"
+        self._replan_request = event.request_id
+        self._pending = None
+        self._record(event.current_position, self._goal_m, {}, False,
+                     f"控制器请求重新规划 {event.reason}")
+        self._queue_plan()
+
+    def _status_text(self, result, debug) -> str:
+        if result.mode == "BRAKING":
+            need = debug.estimated_stopping_distance
+            left = debug.remaining_old_path_length
+            if need is not None and left is not None:
+                return f"沿旧轨迹制动，还需 {need:.2f} m，旧轨迹剩 {left:.2f} m"
+            return "沿旧轨迹制动"
+        if result.mode == "REPLANNING" or debug.hold_reason == "WAIT_REPLAN":
+            return "已停稳，等待重新规划"
+        if debug.hold_reason == "SWITCH_STOPPED":
+            cause = debug.direct_reject_reason or ""
+            return f"已停稳，重试接入 {cause}".strip()
+        if debug.hold_reason == "BRAKE_INFEASIBLE":
+            return "制动不可行，旧走廊内悬停"
+        if debug.hold_reason == "USER_HOVER":
+            return "手动悬停"
+        if debug.hold_reason == "GOAL_FINISHED":
+            miss = None if self._goal_m is None else float(np.linalg.norm(self._position - self._goal_m))
+            if miss is not None and miss > 0.5:
                 self._maybe_auto_replan()
-            else:
-                self._status = "已到达目标"
-        elif self._status.startswith(("制动中", "换路过渡中")):
-            self._status = "跟踪中"
+                return f"路径已走完，距目标 {miss:.2f} m"
+            return "已到达目标"
+        if result.success:
+            return "跟踪中"
+        return f"{result.reason} {debug.detail}".strip()
 
     def _maybe_auto_replan(self) -> None:
         """Ask for a fresh plan when the current one ran out short of the goal.
@@ -1128,7 +1165,7 @@ class LiveSession:
             payload = {
                 "running": self.running(),
                 "stopping_for_update": self._stopping,
-                "transition_steps": self._transition_steps, "transition": self._transition,
+                "mode": self._mode, "hold_reason": self._hold_reason, "switch": self._switch,
                 "controller": "mpcc.MPCCController", "reason": self._reason,
                 "status": self._status,
                 "dt": self.dt,
@@ -1202,8 +1239,9 @@ class PanelHandler(BaseHTTPRequestHandler):
                 return
             if parsed.path == "/api/health":
                 self._json(200, {"ready": bool(self.core.ready), "controller": "mpcc.MPCCController",
-                                 "transition_enabled": ControllerConfig().transition_enabled,
-                                 "stop_retry_speed_tol": ControllerConfig().stop_retry_speed_tol,
+                                 "brake_decel": ControllerConfig().brake_decel,
+                                 "stop_speed_threshold": ControllerConfig().stop_speed_threshold,
+                                 "stop_confirm_cycles": ControllerConfig().stop_confirm_cycles,
                                  "device": self.core.device,
                                  "error": self.core.error,
                                  "switch_t": SWITCH_T,

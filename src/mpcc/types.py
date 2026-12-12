@@ -39,6 +39,9 @@ class Reason:
     HARD_VIOLATION = "HARD_VIOLATION"
     INVALID_STATE = "INVALID_STATE"
     NO_VALID_COMMAND = "NO_VALID_COMMAND"
+    BRAKING = "BRAKING"
+    WAITING_REPLAN = "WAITING_REPLAN"
+    BRAKE_INFEASIBLE = "BRAKE_INFEASIBLE"
 
     ALL = (
         OK,
@@ -57,6 +60,9 @@ class Reason:
         HARD_VIOLATION,
         INVALID_STATE,
         NO_VALID_COMMAND,
+        BRAKING,
+        WAITING_REPLAN,
+        BRAKE_INFEASIBLE,
     )
 
 
@@ -66,6 +72,24 @@ class Command(IntEnum):
     UPDATE = 1
     CONTINUE = 0
     HOVER = 2
+
+
+class Mode(IntEnum):
+    """Running mode of the controller (section 2 of the rework plan)."""
+
+    TRACKING = 0
+    BRAKING = 1
+    HOVERING = 2
+    REPLANNING = 3
+
+
+class HoldReason:
+    """Why the controller stopped holding the trajectory it was tracking."""
+
+    USER_HOVER = "USER_HOVER"
+    SWITCH_STOPPED = "SWITCH_STOPPED"
+    GOAL_FINISHED = "GOAL_FINISHED"
+    WAIT_REPLAN = "WAIT_REPLAN"
 
 
 # ---------------------------------------------------------------------------
@@ -289,12 +313,11 @@ class ControllerConfig:
     linearization_tolerance_m: float = 0.25
     brake_speed_profile_ds_m: float = 0.1
     max_tracking_solves: int = 2
-    stop_retry_speed_tol: float = .01
-    transition_enabled: bool = True
-    transition_max_steps: int = 60
-    transition_lookahead_m: float = 1.5
-    transition_position_tol: float = .04
-    transition_lateral_tol: float = .06
+    # switch recovery
+    brake_decel: float = 2.0
+    brake_margin_m: float = 0.5
+    stop_speed_threshold: float = 0.10
+    stop_confirm_cycles: int = 5
 
     def __post_init__(self) -> None:
         def positive(name: str) -> None:
@@ -313,12 +336,11 @@ class ControllerConfig:
                      "region_search_stations", "max_tracking_solves"):
             if not isinstance(getattr(self, name), (int, np.integer)):
                 raise ValueError(f"{name} must be an integer")
-        if not isinstance(self.transition_max_steps, int) or self.transition_max_steps < 10:
-            raise ValueError("transition_max_steps must be an integer >= 10")
-        positive("stop_retry_speed_tol")
-        positive("transition_lookahead_m")
-        positive("transition_position_tol")
-        positive("transition_lateral_tol")
+        positive("brake_decel")
+        positive("stop_speed_threshold")
+        non_negative("brake_margin_m")
+        if not isinstance(self.stop_confirm_cycles, (int, np.integer)) or self.stop_confirm_cycles < 1:
+            raise ValueError("stop_confirm_cycles must be an integer >= 1")
         positive("dt")
         positive("tau")
         positive("v_cruise")
@@ -481,20 +503,55 @@ class MPCCRequest:
 
 
 @dataclass(frozen=True)
+class ReplanRequest:
+    """Event asking the upper layer for a new trajectory from rest (section 6)."""
+
+    required: bool
+    request_id: str
+    rejected_trajectory_id: Optional[int]
+    reason: str
+    current_position: np.ndarray
+    current_velocity: np.ndarray
+    current_yaw: Optional[float] = None
+    goal_position: Optional[np.ndarray] = None
+
+    def as_dict(self) -> dict:
+        return {
+            "required": self.required,
+            "request_id": self.request_id,
+            "rejected_trajectory_id": self.rejected_trajectory_id,
+            "reason": self.reason,
+            "current_position": np.array(self.current_position, copy=True).tolist(),
+            "current_velocity": np.array(self.current_velocity, copy=True).tolist(),
+            "current_yaw": self.current_yaw,
+            "goal_position": (None if self.goal_position is None
+                              else np.array(self.goal_position, copy=True).tolist()),
+        }
+
+
+@dataclass(frozen=True)
 class StepDebug:
     """Diagnostics of one controller cycle.  Missing values are ``None``."""
 
     detail: str = ""
     assumed_previous: bool = False
+    mode: str = "TRACKING"
+    hold_reason: Optional[str] = None
     stopping_for_update: bool = False
     pending_path_id: Optional[int] = None
     stopped_cycles: int = 0
     retried_from_stop: bool = False
-    transitioning: bool = False
-    transition_steps: int = 0
-    join_progress: Optional[float] = None
-    direct_failure: Optional[str] = None
-    previous_intervals: int = 0
+    update_attempt_stage: str = ""
+    direct_reject_reason: Optional[str] = None
+    stopped_retry_reason: Optional[str] = None
+    braking_start_speed: Optional[float] = None
+    measured_speed: Optional[float] = None
+    brake_acceleration_limit: Optional[float] = None
+    estimated_stopping_distance: Optional[float] = None
+    remaining_old_path_length: Optional[float] = None
+    stop_confirm_count: int = 0
+    replan_request_id: Optional[str] = None
+    replan_request_reason: Optional[str] = None
     corridor_path_id: Optional[int] = None
     predicted_states: Optional[np.ndarray] = None
     reason: str = ""
@@ -544,6 +601,8 @@ class ControlResult:
     command_valid: bool
     reason: str
     debug: Optional[StepDebug] = None
+    mode: str = "TRACKING"
+    replan_request: Optional["ReplanRequest"] = None
 
     def as_dict(self) -> dict:
         return {
@@ -555,6 +614,8 @@ class ControlResult:
             "command_valid": self.command_valid,
             "reason": self.reason,
             "debug": None if self.debug is None else self.debug.as_dict(),
+            "mode": self.mode,
+            "replan_request": None if self.replan_request is None else self.replan_request.as_dict(),
         }
 
 

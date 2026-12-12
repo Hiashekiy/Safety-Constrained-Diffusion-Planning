@@ -43,6 +43,16 @@ from mpcc.types import (  # noqa: E402
     Region,
 )
 
+# Reasons a trajectory switch may legitimately report on its own update cycle.
+SWITCH_REASONS = {
+    Reason.OUTSIDE_NEW_CORRIDOR,
+    Reason.NO_CORRIDOR_CHAIN,
+    Reason.AMBIGUOUS_PROJECTION,
+    Reason.BRAKING,
+    Reason.QP_FAILED,
+    Reason.HARD_VIOLATION,
+}
+
 # ---------------------------------------------------------------------------
 # independent simulator
 # ---------------------------------------------------------------------------
@@ -214,7 +224,7 @@ def _build_scenarios() -> List[Scenario]:
     sc.note = "180 degree turn into a wide corridor"
     scenarios.append(sc)
 
-    sc = Scenario("handover_180deg_narrow", (0.0, 0.0), (0.0, 0.0), straight, goal=goal, max_steps=200)
+    sc = Scenario("handover_180deg_narrow", (0.0, 0.0), (0.0, 0.0), straight, goal=goal, max_steps=60)
     sc.events.append(Event(20, Command.UPDATE, points=back, corridor=_corridor(back, 0.3)))
     sc.expect_finish = False
     sc.expect_reason = Reason.NO_CORRIDOR_CHAIN
@@ -232,7 +242,7 @@ def _build_scenarios() -> List[Scenario]:
     scenarios.append(sc)
 
     # new region does not contain the current position
-    sc = Scenario("new_region_rejected", (0.0, 0.0), (0.0, 0.0), straight, goal=goal, max_steps=200)
+    sc = Scenario("new_region_rejected", (0.0, 0.0), (0.0, 0.0), straight, goal=goal, max_steps=60)
     far = _arc_points([(30.0, 10.0), (40.0, 10.0)])
     sc.events.append(Event(20, Command.UPDATE, points=far, corridor=_corridor(far, 0.5)))
     sc.expect_finish = False
@@ -240,7 +250,7 @@ def _build_scenarios() -> List[Scenario]:
     sc.note = "outside_new_corridor must be reported, old plan kept"
     scenarios.append(sc)
 
-    sc = Scenario("no_intersection", (0.0, 0.0), (0.0, 0.0), straight, goal=goal, max_steps=80)
+    sc = Scenario("no_intersection", (0.0, 0.0), (0.0, 0.0), straight, goal=goal, max_steps=60)
     bad = _straight(10.)
     split = Corridor([0, 10], [Region([[1, 0]], [1.25]), Region([[-1, 0]], [-2.5])])
     sc.events.append(Event(10, Command.UPDATE, bad, split))
@@ -282,15 +292,17 @@ def _build_scenarios() -> List[Scenario]:
     repl = _arc_points([(5., 0.), (8., 4.)])
     sc.events.append(Event(40, Command.UPDATE, repl, _corridor(repl, 1.)))
     scenarios.append(sc)
-    sc = Scenario("mismatched_length", (0., 0.), (0., 0.), straight,
+    sc = Scenario("mismatched_length", (0., 0.), (0., 0.), straight, max_steps=60,
                   expect_finish=False, expect_reason=Reason.INVALID_PLAN)
     sc.events.append(Event(10, Command.UPDATE, straight, _corridor(_straight(10.))))
     scenarios.append(sc)
 
     # Wide departure tube followed by a turn too tight for direct takeover.
-    for label, offset, direction in (("forward", 1., (1., 0.)), ("90", 0., (0., 1.)),
-                                     ("180", 0., (-1., 0.))):
-        points = np.array([.8 + offset, 0.]) + np.outer([0., 6.], direction)
+    # The corridor starts just past the braked stop point (about 1.4 m from a
+    # 2 m/s switch), so the vehicle may stop inside it and retry from rest.
+    for label, start, direction in (("forward", 1.8, (1., 0.)), ("90", 2.0, (0., 1.)),
+                                    ("180", 2.6, (-1., 0.))):
+        points = np.array([start, 0.]) + np.outer([0., 6.], direction)
         scenarios.append(Scenario("handover_transition_" + label, (0., 0.), (2., 0.),
                                   _straight(12.), half_width=3.,
                                   events=[Event(4, Command.UPDATE, points, _corridor(points, .55))]))
@@ -330,14 +342,15 @@ def run_scenario(sc: Scenario, cfg: ControllerConfig, seed: int, pace=False) -> 
         events[0] = Event(0, Command.UPDATE, sc.initial_points,
                           _corridor(sc.initial_points, sc.half_width, sc.margin))
     path = finished_at = None
+    candidate = None
     tubes = {}
-    transition_steps = 0
-    reasons, updates = {}, []
+    brake_steps = stop_retries = replan_requests = 0
+    reasons, rejects, updates = {}, {}, []
     solve_ms, step_ms, jumps, margins, lateral, trace = [], [], [], [], [], []
     prev = sim.velocity.copy()
     command = Command.CONTINUE
     fallbacks = dropped_corridors = invalid = violations = 0
-    for step in range(min(sc.max_steps, 60) if sc.expect_reason else sc.max_steps):
+    for step in range(sc.max_steps):
         if pace and step:
             time.sleep(max(0, cfg.dt - (time.perf_counter() - start)))
         event = events.get(step)
@@ -347,33 +360,42 @@ def run_scenario(sc: Scenario, cfg: ControllerConfig, seed: int, pace=False) -> 
         if command == Command.UPDATE:
             cid = 5 if sc.name == "repeated_update" and step == 6 else step
             request = MPCCRequest(command, event.points, event.corridor, cid)
-            command = Command.HOVER if step and sc.expect_reason else Command.CONTINUE
+            command = Command.CONTINUE
         state = sim.state()
         start = time.perf_counter()
         result = ctrl.step(state, request)
         step_ms.append((time.perf_counter() - start) * 1000)
         debug = result.debug
-        transition_steps += int(debug.transitioning)
+        brake_steps += int(debug.mode == "BRAKING")
+        stop_retries += int(debug.retried_from_stop)
+        replan_requests += int(result.replan_request is not None)
         reason = result.reason
         reasons[reason] = reasons.get(reason, 0) + 1
+        for key in (debug.direct_reject_reason, debug.stopped_retry_reason):
+            if key:
+                rejects[key] = rejects.get(key, 0) + 1
         if debug.solve_ms is not None:
             solve_ms.append(debug.solve_ms)
         if debug.fallback != "none" and result.command_valid:
             fallbacks += 1
         if request.command == Command.UPDATE:
             updates.append(dict(step=step, reason=reason, active=debug.active_path_id,
-                                direct_failure=debug.direct_failure, join=debug.join_progress,
+                                direct_failure=debug.direct_reject_reason,
+                                stopped_retry=debug.stopped_retry_reason, mode=debug.mode,
                                 speed=float(np.linalg.norm(state.velocity)), progress=debug.measured_progress))
-            if result.success:
-                path = Polyline(event.points)
-                tubes[cid] = normalise_corridor(event.corridor, path.length, cfg.corridor_margin_tol_m,
-                                                 event.corridor.margin_m)
-                finished_at = None
+            candidate = (cid, event.points, event.corridor)
         trace.append(dict(step=step, position=state.position.tolist(), velocity=state.velocity.tolist(),
                           command=request.command.name, reason=reason, detail=debug.detail,
-                          owner=debug.corridor_path_id, transition_steps=debug.transition_steps,
+                          owner=debug.corridor_path_id, mode=debug.mode, hold=debug.hold_reason,
+                          stopped_cycles=debug.stopped_cycles,
                           success=result.success, finished=result.finished, valid=result.command_valid,
                           yaw_rate=result.yaw_rate, setpoint=result.velocity.tolist() if result.command_valid else None))
+        if candidate and debug.active_path_id == candidate[0]:
+            path = Polyline(candidate[1])
+            tubes[candidate[0]] = normalise_corridor(
+                candidate[2], path.length, cfg.corridor_margin_tol_m, candidate[2].margin_m)
+            finished_at = None
+            candidate = None
         if not result.command_valid:
             invalid += 1
             break
@@ -409,7 +431,8 @@ def run_scenario(sc: Scenario, cfg: ControllerConfig, seed: int, pace=False) -> 
     timeouts = reasons.get(Reason.TIMEOUT, 0)
     goal_error = float(np.linalg.norm(sim.position - path.points[-1])) if path else math.nan
     return {
-        "scenario": sc.name, "transition_steps": transition_steps,
+        "scenario": sc.name, "brake_steps": brake_steps, "stop_retries": stop_retries,
+        "replan_requests": replan_requests,
         "steps": steps_run, "trace": trace, "updates": updates,
         "invalid": invalid, "violations": violations, "timeout_rate": timeouts / steps_run,
         "held": finished_at is not None and step - finished_at >= math.ceil(2 / cfg.dt),
@@ -417,7 +440,7 @@ def run_scenario(sc: Scenario, cfg: ControllerConfig, seed: int, pace=False) -> 
         "finished_step": finished_at,
         "goal_error": goal_error,
         "final_position": sim.position.tolist(),
-        "reasons": reasons,
+        "reasons": reasons, "rejects": rejects,
         "timeouts": timeouts,
         "fallbacks": fallbacks,
         "dropped_corridors": dropped_corridors,
@@ -447,7 +470,8 @@ def _verdict(record: Dict) -> Tuple[bool, str]:
             ok = False
             problems.append(key)
     if record["scenario"] == "no_path_hold" and (
-            record["reasons"].get(Reason.NO_PATH) != record["steps"]
+            record["trace"][0]["reason"] != Reason.NO_PATH
+            or any(step["mode"] != "HOVERING" for step in record["trace"])
             or np.linalg.norm(record["final_position"]) > 1e-6):
         ok = False
         problems.append("no-path drift or wrong reason")
@@ -464,12 +488,21 @@ def _verdict(record: Dict) -> Tuple[bool, str]:
         problems.append("actual corridor violation")
     for update in record["updates"]:
         expected = record["expect_reason"] if update["step"] else None
-        if update["reason"] != (expected or Reason.OK) or (expected and update["active"] != 0):
+        allowed = {expected, Reason.OK, Reason.BRAKING} if expected else {Reason.OK} | SWITCH_REASONS
+        if update["reason"] not in allowed or (
+                expected and expected not in (update["reason"], update["direct_failure"])):
             ok = False
             problems.append(f"update {update}")
-    if record["scenario"].startswith("handover_transition_") and not record["transition_steps"]:
+    if record["scenario"].startswith("handover_transition_") and not record["brake_steps"]:
         ok = False
-        problems.append("missing transition")
+        problems.append("missing braking handover")
+    recoverable = {str(Reason.OUTSIDE_NEW_CORRIDOR), str(Reason.NO_CORRIDOR_CHAIN)}
+    if record["expect_reason"] in recoverable and (
+            not record["brake_steps"] or record["stop_retries"] != 1
+            or record["replan_requests"] != 1
+            or record["trace"][-1]["mode"] != "REPLANNING"):
+        ok = False
+        problems.append("stop-retry-replan chain incomplete")
     if record["expect_finish"] and not record["held"]:
         ok = False
         problems.append("not finished")
@@ -479,7 +512,9 @@ def _verdict(record: Dict) -> Tuple[bool, str]:
     if record["reasons"].get(str(Reason.HARD_VIOLATION), 0):
         ok = False
         problems.append("hard_violation")
-    if record["expect_reason"] is not None and record["reasons"].get(record["expect_reason"], 0) == 0:
+    if (record["expect_reason"] is not None
+            and record["reasons"].get(record["expect_reason"], 0) == 0
+            and record["rejects"].get(record["expect_reason"], 0) == 0):
         ok = False
         problems.append(f"missing {record['expect_reason']}")
     if record["timeouts"] and record["steps"] > 5 and record["expect_finish"]:

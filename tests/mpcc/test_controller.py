@@ -150,7 +150,8 @@ def test_atomic_and_hover(fake):
     assert ctl.step(STATE, update(0)).reason == Reason.STALE_UPDATE
     r = ctl.step(STATE, update(2, width=.8))
     assert r.reason == Reason.GOAL_OUTSIDE_CORRIDOR and r.debug.active_path_id == 1
-    assert not ctl.step(STATE, update(2)).success
+    # An input-error rejection never invalidates the trajectory itself (section 3.1).
+    assert ctl.step(STATE, update(2)).success
     assert ctl.step(STATE, ControlRequest()).success
 
 
@@ -184,8 +185,9 @@ def test_brake_after_takeover_and_resume(fake):
     assert r.debug.fallback == "rollout" and r.debug.geometry_verified
     fake.status = 0
     assert not ctl.step(STATE, update(2)).success
+    # Braking owns CONTINUE until the stop is confirmed (section 4.1).
     r = ctl.step(STATE, ControlRequest())
-    assert r.success and not r.debug.warm_start_enabled
+    assert not r.success and r.reason == Reason.BRAKING and not r.debug.warm_start_enabled
 
 
 def test_diagonal_violation():

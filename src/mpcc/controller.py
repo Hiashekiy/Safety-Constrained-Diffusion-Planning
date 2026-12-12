@@ -1,4 +1,10 @@
-"""One synchronous control cycle with transactional path adoption."""
+"""One synchronous control cycle with transactional path adoption.
+
+A new trajectory is only committed after a full attach check.  When the current
+state cannot take it over, the controller keeps the committed trajectory, brakes
+along it, stops, retries from rest and finally asks the upper layer for a new
+trajectory instead of hovering forever.
+"""
 from copy import deepcopy
 from dataclasses import dataclass
 import math
@@ -10,9 +16,14 @@ from .path import (InvalidPlan, NormalizedCorridor, Polyline, normalise_corridor
                    plan_regions, speed_profile)
 from .solver import (SolveOutcome, TrackingReference, _model, _model6, _verify_hold,
                      solve_hold, solve_tracking, warm_start_supported)
-from .transition import prepare_transition
-from .types import (Command, ControllerConfig, ControlResult, Corridor, Reason,
-                    StepDebug, as_float_array, trajectory_digest, wrap_angle)
+from .types import (Command, ControllerConfig, ControlResult, Corridor, HoldReason, Mode,
+                    Reason, ReplanRequest, StepDebug, as_float_array, trajectory_digest,
+                    wrap_angle)
+
+# Failures that say "not from this state", never "this trajectory is wrong".
+RECOVERABLE = (Reason.OUTSIDE_NEW_CORRIDOR, Reason.NO_CORRIDOR_CHAIN,
+               Reason.AMBIGUOUS_PROJECTION, Reason.QP_FAILED, Reason.HARD_VIOLATION,
+               Reason.TIMEOUT)
 
 
 @dataclass
@@ -35,16 +46,26 @@ def _roll(x, inputs, model):
 
 
 class MPCCController:
+    """TRACKING / BRAKING / HOVERING / REPLANNING around one MPC core."""
+
     def __init__(self, config=None, c_prev=None):
         self.cfg = config or ControllerConfig()
         self._cache = {}
-        # _plan is the accepted destination. _source owns the current braking tube.
-        self._source = self._bridge = None
-        self._pending = None
-        self._stopped_cycles = 0
-        self._retry_failed = False
-        self._plan = self._warm = self._anchor = self._debug = None
-        self._last_id = self._rejected = self._yaw = None
+        # _plan is the committed trajectory.  _pending waits for a later attempt.
+        self._plan = self._pending = None
+        self._mode = Mode.TRACKING
+        self._hold_reason = None
+        self._pending_reason = None
+        self._stage = ""
+        self._brake_speed = 0.
+        self._retry_used = self._accepted = False
+        self._stop_distance = self._remaining = self._measured = None
+        self._stop_count = 0
+        self._replan = self._replan_event = None
+        self._replan_seq = 0
+        self._warm = self._anchor = self._debug = None
+        self._last_id = None
+        self._yaw = None
         self._z = self.cfg.z_ref
         self._finished = self._holding = False
         self._goal_count = self._settled = 0
@@ -60,20 +81,22 @@ class MPCCController:
             self._plan.profile = speed_profile(self._plan.path, cfg)
         if self._pending:
             self._pending.profile = speed_profile(self._pending.path, cfg)
-        if self._bridge:
-            self._bridge = None
         self.cfg = cfg
         self._warm = None
         self._cache.clear()
 
     def sync_command(self, c_prev):
         self._prev = as_float_array(c_prev, (2,), "c_prev")
-        self._stopped_cycles = 0
+        self._stop_count = 0
         self._warm = None
 
     @property
     def last_debug(self):
         return deepcopy(self._debug)
+
+    @property
+    def mode(self):
+        return self._mode
 
     def _elapsed(self):
         return (perf_counter() - self._start) * 1000
@@ -105,13 +128,11 @@ class MPCCController:
             if self._pending is not None and i == self._pending.identifier:
                 digest = trajectory_digest(request.trajectory) + Corridor.from_payload(request.corridor).digest()
                 return None, None if digest == self._pending.digest else Reason.ID_CONFLICT
-            if i == self._last_id and self._rejected:
-                return None, self._rejected
         tube = Corridor.from_payload(request.corridor)
         path = Polyline(request.trajectory)
         digest = trajectory_digest(request.trajectory) + tube.digest()
         if i is not None and i == self._last_id:
-            if self._plan.identifier != i:
+            if self._plan is None or self._plan.identifier != i:
                 return None, Reason.STALE_UPDATE
             return None, None if digest == self._plan.digest else Reason.ID_CONFLICT
         tube = normalise_corridor(tube, path.length, cfg.corridor_margin_tol_m, tube.margin_m)
@@ -120,7 +141,11 @@ class MPCCController:
             raise InvalidPlan(Reason.GOAL_OUTSIDE_CORRIDOR)
         return _Plan(path, tube, speed_profile(path, cfg), i, digest), None
 
-    def _track(self, plan, m, new):
+    def _brake_limit(self):
+        cfg = self.cfg
+        return min(cfg.r_max, cfg.a_max * cfg.d / cfg.dt) * math.cos(math.pi / cfg.polygon_facets)
+
+    def _track(self, plan, m, new, brake=None):
         cfg, path = self.cfg, plan.path
         proj = path.project(m.position, plan.observed,
                             cfg.initial_project_offset_m if new else cfg.project_ahead_m,
@@ -137,6 +162,8 @@ class MPCCController:
         h, a = cfg.dt, cfg.a_s_max
         n = math.floor(math.sqrt(2 * left / a) / h)
         nu = min(nu, (left + .5 * a * h*h * n*(n+1)) / ((n+.5)*h))
+        if brake is not None:
+            return self._brake_along(plan, m, brake, s, left, nu)
         warm = None if new else self._warm
         if warm is not None and abs(warm.states[6, 1] - s) <= cfg.progress_sync_window:
             s, nu = warm.states[6:, 1]
@@ -177,33 +204,47 @@ class MPCCController:
             out = SolveOutcome(False, Reason.HARD_VIOLATION, "linearisation or branch")
         return out
 
-    def _handover(self, bridge, m):
-        cfg = self.cfg
-        chain = bridge.chain()
-        first = bridge.tube.regions[chain.interval_regions[0]]
-        if first.clearance(m.position) < -cfg.residual_tol:
-            return SolveOutcome(False, Reason.HARD_VIOLATION, "outside transition cell")
-        remaining = cfg.budget_ms - cfg.brake_reserve_ms - self._elapsed()
-        if remaining <= 0:
-            return SolveOutcome(False, Reason.TIMEOUT)
-        x = np.r_[m.position, m.velocity, self._prev]
-        out = self._solve(solve_hold, x, chain, bridge.tube, None, None, None, None,
-                          None, cfg, remaining, True, bridge.goal)
-        if out.ok:
-            self._chain = chain
+    def _brake_along(self, plan, m, v0, s, left, nu):
+        """Constrained braking: the reference speed ramps to zero along the old path."""
+        cfg, path = self.cfg, plan.path
+        a = min(cfg.brake_decel, self._brake_limit())
+        # The reference is anchored on the measured speed, so every cycle asks
+        # for one more cycle of deceleration instead of re-offering the entry
+        # speed (which makes the QP settle on a non-zero crawl).
+        v_meas = float(np.linalg.norm(m.velocity))
+        v_entry = max(v0, v_meas)
+        self._stop_distance = v_meas * v_meas / (2 * a) + cfg.brake_margin_m
+        self._remaining = left
+        if left + cfg.residual_tol < v_entry * v_entry / (2 * a) + cfg.brake_margin_m:
+            return SolveOutcome(False, Reason.BRAKE_INFEASIBLE,
+                                f"old path leaves {left:.2f} m, stopping needs {self._stop_distance:.2f} m")
+        if v_meas > a * cfg.horizon * cfg.dt:
+            return SolveOutcome(False, Reason.BRAKE_INFEASIBLE,
+                                f"horizon {cfg.horizon * cfg.dt:.2f} s cannot stop from {v_meas:.2f} m/s")
+        v_ref = np.maximum(0., v_meas - a * cfg.dt * np.arange(cfg.horizon + 1))
+        stations = s + np.concatenate(([0.], np.cumsum(v_ref[:-1] * cfg.dt)))
+        stations = np.minimum(stations, path.length)
+        ref = TrackingReference.build(path, stations, stations, v_ref)
+        chain = plan_regions(plan.tube, m.position, ref.r, stations, cfg, False)
+        if not chain.ok:
+            return SolveOutcome(False, chain.reason, chain.detail)
+        x = np.r_[m.position, m.velocity, self._prev, s, nu]
+        budget = cfg.budget_ms - cfg.brake_reserve_ms - self._elapsed()
+        out = self._solve(solve_tracking, x, ref, chain, plan.tube, path, path.points[-1],
+                          path.length, None, None, None, None, cfg, budget)
+        if not out.ok:
+            return out
+        if out.branch_jump or out.linearization_distortion > cfg.linearization_tolerance_m:
+            return SolveOutcome(False, Reason.HARD_VIOLATION, "linearisation or branch")
+        self._chain = chain
         return out
 
     def _hold(self, m):
         cfg = self.cfg
-        if not self._holding:
-            self._yaw = m.yaw
-            self._anchor = None
-            self._settled = 0
-        self._bridge = None
-        self._holding = True
         self._warm = None
         self._goal_count = 0
-        if self._finished:
+        self._holding = True
+        if self._finished and self._plan is not None:
             self._anchor = self._plan.path.points[-1].copy()
         if self._anchor is None:
             self._settled = self._settled + 1 if self._slow(m) else 0
@@ -223,13 +264,13 @@ class MPCCController:
         A, B = _model6(cfg)
         X = _roll(x, U, (A, B))
         tube = self._chain = None
-        if self._source:
-            tube = self._source.tube
-            s = self._source.path.project(m.position, self._source.observed, cfg.project_ahead_m,
-                                          cfg.project_back_m, m.velocity).s
+        if self._plan is not None:
+            source, tube = self._plan, self._plan.tube
+            s = source.path.project(m.position, source.observed, cfg.project_ahead_m,
+                                    cfg.project_back_m, m.velocity).s
             stations = [s]
             for p in X[:2].T[1:]:
-                s = self._source.path.project(p, s, cfg.project_ahead_m, cfg.project_back_m).s
+                s = source.path.project(p, s, cfg.project_ahead_m, cfg.project_back_m).s
                 stations.append(s)
             self._chain = plan_regions(tube, m.position, X[:2].T, np.array(stations),
                                        cfg.replace(region_overlap_m=0), False)
@@ -250,24 +291,234 @@ class MPCCController:
         return (np.linalg.norm(m.velocity) <= self.cfg.goal_speed_tol
                 and np.linalg.norm(self._prev) <= self.cfg.goal_command_tol)
 
-    def _at_rest(self, m):
-        tol = self.cfg.stop_retry_speed_tol
-        return max(np.linalg.norm(m.velocity), np.linalg.norm(self._prev)) <= tol
+    def _retry_due(self):
+        """One stopped retry per candidate, only after the stop is confirmed (5.1)."""
+        return (self._pending is not None and not self._retry_used
+                and self._stop_count >= self.cfg.stop_confirm_cycles)
+
+    def _stopped(self, m):
+        """Measured speed only: the plant, not the command, decides (section 4.4)."""
+        return float(np.linalg.norm(m.velocity)) <= self.cfg.stop_speed_threshold
+
+    def _try_accept(self, plan, m):
+        """Full attach check from the latest measurement (sections 3.2 and 5.1)."""
+        plan.observed = 0.
+        out = self._track(plan, m, True)
+        if out.ok and self._elapsed() > self.cfg.budget_ms - self.cfg.brake_reserve_ms:
+            out = SolveOutcome(False, Reason.TIMEOUT)
+        return out
+
+    def _commit(self, plan, out):
+        self._plan = plan
+        self._pending = None
+        self._pending_reason = None
+        self._replan = None
+        self._mode = Mode.TRACKING
+        self._hold_reason = None
+        self._holding = False
+        self._finished = False
+        self._goal_count = 0
+        self._settled = 0
+        self._stop_count = 0
+        self._anchor = None
+        self._warm = out
+        self._accepted = True
+        if plan.identifier is not None and (self._last_id is None or plan.identifier > self._last_id):
+            self._last_id = plan.identifier
+
+    def _enter_hover(self, m, reason):
+        if self._mode is not Mode.HOVERING:
+            self._settled = 0
+            if reason is not HoldReason.SWITCH_STOPPED:
+                self._anchor = None
+        self._mode = Mode.HOVERING
+        self._hold_reason = reason
+        self._holding = True
+
+    def _resume(self):
+        """CONTINUE from a user hover: drop the hold anchor and track again."""
+        self._mode = Mode.TRACKING
+        self._hold_reason = None
+        self._holding = False
+        self._settled = self._goal_count = 0
+        self._anchor = None
+        self._warm = None
+
+    def _enter_braking(self, m, reason):
+        self._mode = Mode.BRAKING
+        self._brake_speed = float(np.linalg.norm(m.velocity))
+        self._pending_reason = self._pending_reason or reason
+        self._hold_reason = None
+        self._holding = False
+        self._settled = 0
+        self._stop_count = 0
+        self._anchor = None
+        self._replan = None
+
+    def _cancel_pending(self):
+        self._pending = None
+        self._pending_reason = None
+        self._replan = None
+        self._stop_count = 0
+        if self._mode is Mode.REPLANNING:
+            self._mode = Mode.HOVERING
+
+    def _build_replan(self, m, reason):
+        pending = self._pending
+        if pending is None:
+            return None
+        if (self._replan is not None
+                and self._replan.rejected_trajectory_id == pending.identifier
+                and self._replan.reason == reason):
+            return None
+        self._replan_seq += 1
+        return ReplanRequest(
+            required=True,
+            request_id=f"replan-{self._replan_seq}-{pending.identifier}",
+            rejected_trajectory_id=pending.identifier,
+            reason=reason,
+            current_position=np.array(m.position, copy=True),
+            current_velocity=np.array(m.velocity, copy=True),
+            current_yaw=m.yaw,
+            goal_position=np.array(pending.path.points[-1], copy=True),
+        )
+
+    def _enter_replanning(self, m, reason):
+        self._mode = Mode.REPLANNING
+        self._hold_reason = HoldReason.WAIT_REPLAN
+        self._holding = True
+        self._warm = None
+        self._stop_count = 0
+        event = self._build_replan(m, reason)
+        if event is not None:
+            self._replan_event = self._replan = event
+
+    def _stop_hover(self, m):
+        self._enter_hover(m, HoldReason.SWITCH_STOPPED)
+        self._anchor = m.position.copy()
+        if m.yaw is not None:
+            self._yaw = float(m.yaw)
+        self._warm = None
+
+    def _braking_step(self, m):
+        """BRAKING: keep the old corridor, decelerate, stop, then retry once."""
+        cfg = self.cfg
+        out = self._track(self._plan, m, False, brake=self._brake_speed) if self._plan else SolveOutcome(
+            False, Reason.BRAKE_INFEASIBLE, "no committed trajectory to brake along")
+        if not out.ok:
+            # Nothing feasible left to brake with: hold inside the old corridor and
+            # report the failure.  The corridor is never dropped.
+            self._fallback = "brake"
+            hold = self._hold(m)
+            hold.detail = out.detail or hold.detail
+            hold.status = out.status
+            if self._stop_count >= cfg.stop_confirm_cycles:
+                self._stop_hover(m)
+            if hold.ok and out.reason not in (Reason.BRAKE_INFEASIBLE, Reason.TIMEOUT):
+                # The delivered command is a verified hold inside the old corridor:
+                # a discarded solve failure is not what this cycle reports.
+                return hold, Reason.BRAKING
+            return hold, out.reason
+        self._warm, self._holding = out, False
+        if self._stop_count < cfg.stop_confirm_cycles:
+            return out, None
+        self._stop_hover(m)
+        if self._pending is None:
+            return out, None
+        self._retry_used = True
+        return self._stopped_retry(m)
+
+    def _stopped_retry(self, m):
+        pending = self._pending
+        self._stage = "STOPPED_RETRY"
+        out = self._try_accept(pending, m)
+        if out.ok:
+            self._commit(pending, out)
+            return out, None
+        self._pending_reason = out.reason
+        if out.reason in RECOVERABLE:
+            self._enter_replanning(m, out.reason)
+            return self._hold(m), None
+        self._pending = None
+        return self._hold(m), out.reason
+
+    def _tracking_step(self, m, error=None):
+        cfg = self.cfg
+        if self._plan is None:
+            self._enter_hover(m, HoldReason.USER_HOVER)
+            return self._hold(m), error or Reason.NO_PATH
+        if self._finished:
+            return self._hold(m), error
+        out = self._track(self._plan, m, False)
+        if self._elapsed() > cfg.budget_ms - cfg.brake_reserve_ms:
+            out = SolveOutcome(False, Reason.TIMEOUT)
+        if not out.ok:
+            self._fallback = "brake"
+            return self._hold(m), error or out.reason
+        self._warm, self._holding = out, False
+        self._accepted = True
+        plan = self._plan
+        near = (plan.path.length - plan.observed <= cfg.goal_slack_m
+                and np.linalg.norm(m.position - plan.path.points[-1]) <= cfg.goal_position_tol_m)
+        self._goal_count = self._goal_count + 1 if near and self._slow(m) else 0
+        if self._goal_count >= cfg.goal_confirm_steps:
+            self._finished = True
+        return out, error
+
+    def _dispatch_candidate(self, plan, m, request):
+        cfg = self.cfg
+        if self._mode is Mode.BRAKING:
+            # A newer candidate only replaces the queued one; braking restarts never.
+            self._pending, self._pending_reason = plan, None
+            self._replan = None
+            self._retry_used = False
+            out, error = self._braking_step(m)
+            return self._emit(m, request, out, error)
+        from_rest = self._mode in (Mode.HOVERING, Mode.REPLANNING)
+        self._stage = "STOPPED_RETRY" if from_rest else "DIRECT"
+        self._pending, self._pending_reason = plan, None
+        self._replan = None
+        self._retry_used = False
+        out = self._try_accept(plan, m)
+        if out.ok:
+            self._commit(plan, out)
+            return self._emit(m, request, out, None)
+        self._pending_reason = out.reason
+        if out.reason not in RECOVERABLE:
+            # Input or protocol failure: never a reason to leave the current plan.
+            self._pending = None
+            out, error = self._tracking_step(m, out.reason) if not from_rest else (self._hold(m), out.reason)
+            return self._emit(m, request, out, error)
+        if self._plan is not None and not from_rest:
+            self._fallback = "brake"
+            self._enter_braking(m, out.reason)
+            out, error = self._braking_step(m)
+            return self._emit(m, request, out, error)
+        # Already hovering: this attempt was the stopped retry, so do not repeat it.
+        self._enter_hover(m, HoldReason.SWITCH_STOPPED)
+        hold = self._hold(m)
+        if self._stop_count >= cfg.stop_confirm_cycles:
+            self._retry_used = True
+        return self._emit(m, request, hold, out.reason)
 
     def step(self, state, request):
         self._start = perf_counter()
         self._chain = None
-        self._executing = None
-        self._retrying = False
+        self._stage = ""
         self._fallback = "none"
         self._solve_ms = 0.
         self._assumed = False
+        self._accepted = False
+        self._replan_event = None
+        self._stop_distance = self._remaining = self._measured = None
         cfg = self.cfg
         try:
             m = state.validated()
         except (TypeError, AttributeError, ValueError, OverflowError):
-            self._goal_count = self._settled = self._stopped_cycles = 0
+            self._goal_count = self._settled = self._stop_count = 0
             return self._emit(None, None, SolveOutcome(False, Reason.INVALID_STATE), None)
+        self._measured = float(np.linalg.norm(m.velocity))
+        self._stop_count = self._stop_count + 1 if self._stopped(m) else 0
         if self._prev is None:
             self._assumed = True
             self.sync_command(m.velocity)
@@ -275,154 +526,78 @@ class MPCCController:
             self._z = m.z
         if self._yaw is None:
             self._yaw = m.yaw
-        candidate = error = cmd = None
+        candidate = error = None
         try:
             cmd = request.resolved_command()
             if cmd == Command.HOVER:
-                # Explicit pause cancels a queued switch. Never launch on a hover cycle.
-                self._pending = None
-                self._stopped_cycles = 0
+                self._cancel_pending()
             if cmd == Command.UPDATE:
                 candidate, error = self._candidate(request)
-                if candidate is not None:
-                    self._pending = None
-                    self._stopped_cycles = 0
-                    self._retry_failed = False
-                if error not in (None, Reason.STALE_UPDATE) or (not candidate and self._holding):
-                    cmd = Command.HOVER
-                else:
-                    cmd = Command.CONTINUE
         except (InvalidPlan, TypeError, AttributeError, ValueError, KeyError, OverflowError) as exc:
             error = getattr(exc, "reason", Reason.INVALID_PLAN)
-            cmd = Command.HOVER
-        if self._pending is not None:
-            # The controller, not the sender, owns this single retry. A duplicate
-            # UPDATE may brake but never consumes the retry or starts a new one.
-            if self._at_rest(m):
-                self._stopped_cycles += 1
-            else:
-                self._stopped_cycles = 0
-            if (cmd == Command.CONTINUE and error is None
-                    and self._stopped_cycles >= cfg.goal_confirm_steps):
-                candidate, self._pending = self._pending, None
-                self._retrying = True
-            else:
-                self._fallback = "brake"
-                return self._emit(m, request, self._hold(m), error)
-        if self._retry_failed and not candidate:
-            cmd = Command.HOVER
-        plan = candidate or self._plan
-        failure = None
-        if cmd != Command.HOVER and plan and (candidate or not self._finished):
-            bridge = None if candidate else self._bridge
-            if bridge is not None:
-                out = self._handover(bridge, m)
-            else:
-                out = self._track(plan, m, candidate is not None)
-                eligible = (Reason.OUTSIDE_NEW_CORRIDOR, Reason.NO_CORRIDOR_CHAIN,
-                            Reason.QP_FAILED, Reason.HARD_VIOLATION)
-                if (cfg.transition_enabled and not out.ok and out.reason in eligible
-                        and self._source is not None and self._source is not plan
-                        and self._elapsed() < cfg.budget_ms - cfg.brake_reserve_ms):
-                    trial = prepare_transition(self._source, plan, m, cfg, out.reason)
-                    if trial is not None:
-                        transition = self._handover(trial, m)
-                        if transition.ok:
-                            bridge, out = trial, transition
-                        else:
-                            out.detail += f" | transition {transition.reason} {transition.detail}"
-            if self._elapsed() > cfg.budget_ms - cfg.brake_reserve_ms:
-                out = SolveOutcome(False, Reason.TIMEOUT)
-            if out.ok:
-                if candidate:
-                    self._retry_failed = False
-                    self._finished = False
-                    self._goal_count = 0
-                    if plan.identifier is not None:
-                        self._last_id, self._rejected = plan.identifier, None
-                self._plan, self._holding = plan, False
-                if bridge is not None:
-                    self._goal_count = 0
-                    self._warm = None
-                    self._executing = bridge
-                    self._bridge = bridge.shifted()
-                    if bridge.old_count:
-                        old = bridge.source
-                        old.observed = old.path.project(m.position, old.observed, cfg.project_ahead_m,
-                                                        cfg.project_back_m, m.velocity).s
-                    if self._bridge is None or not self._bridge.old_count:
-                        self._source = plan
-                    if not bridge.old_count:
-                        plan.observed = plan.path.project(m.position, plan.observed,
-                                                         cfg.project_ahead_m, cfg.project_back_m).s
-                    return self._emit(m, request, out, error)
-                self._bridge = None
-                self._source, self._warm = plan, out
-                near = (plan.path.length - plan.observed <= cfg.goal_slack_m
-                        and np.linalg.norm(m.position - plan.path.points[-1]) <= cfg.goal_position_tol_m)
-                self._goal_count = self._goal_count + 1 if near and self._slow(m) else 0
-                if self._goal_count < cfg.goal_confirm_steps:
-                    return self._emit(m, request, out, error)
-                self._finished = True
-            else:
-                failure = out
-                error = error or out.reason
-                if self._retrying:
-                    self._retry_failed = True
-                    if candidate.identifier is not None:
-                        self._rejected = error
-                elif (self._source is not None and (candidate or bridge)
-                      and not self._at_rest(m) and out.reason in (
-                          Reason.OUTSIDE_NEW_CORRIDOR, Reason.NO_CORRIDOR_CHAIN,
-                          Reason.QP_FAILED, Reason.HARD_VIOLATION, Reason.TIMEOUT)):
-                    self._pending = plan
-                    self._stopped_cycles = 0
-        elif plan is None and cmd == Command.CONTINUE:
-            error = error or Reason.NO_PATH
-        if (error and getattr(request, "command", None) in (Command.UPDATE, "UPDATE")
-                and getattr(request, "trajectory_id", None) is not None):
-            i = request.trajectory_id
-            if isinstance(i, (int, np.integer)) and (self._last_id is None or i > self._last_id):
-                self._last_id, self._rejected = i, error
-        if error and error != Reason.NO_PATH:
-            self._fallback = "brake"
-        out = self._hold(m)
-        if failure:
-            out.detail = failure.detail or out.detail
-            out.status = failure.status
+            candidate = None
+            cmd = Command.CONTINUE
+        if cmd == Command.HOVER:
+            self._enter_hover(m, HoldReason.GOAL_FINISHED if self._finished else HoldReason.USER_HOVER)
+            self._accepted = True
+            return self._emit(m, request, self._hold(m), None)
+        if candidate is not None:
+            return self._dispatch_candidate(candidate, m, request)
+        if self._mode is Mode.BRAKING:
+            out, error = self._braking_step(m)
+            return self._emit(m, request, out, error)
+        if self._mode is Mode.REPLANNING:
+            return self._emit(m, request, self._hold(m), error)
+        if self._mode is Mode.HOVERING:
+            if self._retry_due():
+                self._retry_used = True
+                out, error = self._stopped_retry(m)
+                return self._emit(m, request, out, error)
+            if cmd == Command.CONTINUE and self._plan is not None and not self._finished:
+                self._resume()
+                out, error = self._tracking_step(m, error)
+                return self._emit(m, request, out, error)
+            return self._emit(m, request, self._hold(m), error)
+        out, error = self._tracking_step(m, error)
         return self._emit(m, request, out, error)
 
     def _emit(self, m, request, out, error):
         cfg, plan = self.cfg, self._plan
-        bridge = self._executing
-        owner = bridge.source if bridge and bridge.old_count else self._source
         ids = np.array(self._chain.interval_regions) if self._chain else None
-        if bridge and bridge.old_count:
-            ids[:bridge.old_count] -= len(plan.tube.regions)
         velocity = yaw_rate = None
         if m is not None and self._elapsed() >= cfg.budget_ms:
             self._warm = None
             out = SolveOutcome(False, Reason.TIMEOUT)
-        if not out.ok:
-            self._stopped_cycles = 0
         if out.ok:
             self._prev = out.states[4:6, 1].copy()
-            if not self._holding and np.linalg.norm(m.velocity) >= cfg.min_heading_speed:
+            if (not self._holding and plan is not None
+                    and np.linalg.norm(m.velocity) >= cfg.min_heading_speed):
                 t = plan.path.tangent(plan.observed + cfg.yaw_lookahead_m)
-                if bridge:
-                    t = out.states[2:4, min(out.states.shape[1]-1, 3)]
                 if np.linalg.norm(t) > 1e-6:
                     self._yaw = math.atan2(t[1], t[0])
             dz = 0 if m.z is None else self._z - m.z
             velocity = np.r_[self._prev, np.clip(cfg.k_z * dz, -cfg.v_z_max, cfg.v_z_max)]
             delta = 0 if m.yaw is None or self._yaw is None else wrap_angle(self._yaw - m.yaw)
             yaw_rate = float(np.clip(cfg.k_psi * delta, -cfg.omega_max, cfg.omega_max))
-        reason = error or (out.reason if not out.ok else Reason.FINISHED if self._finished
-                           else Reason.HOLDING if self._holding else Reason.OK)
+        if error:
+            reason = error
+        elif not out.ok:
+            reason = out.reason
+        elif self._finished:
+            reason = Reason.FINISHED
+        elif self._mode is Mode.BRAKING:
+            reason = Reason.BRAKING
+        elif self._mode is Mode.REPLANNING:
+            reason = Reason.WAITING_REPLAN
+        elif self._holding:
+            reason = Reason.HOLDING
+        else:
+            reason = Reason.OK
         X = out.states if out.ok else None
         self._debug = StepDebug(
             command=str(getattr(getattr(request, "command", None), "name", "")),
             reason=reason, detail=out.detail, assumed_previous=self._assumed,
+            mode=self._mode.name, hold_reason=self._hold_reason,
             active_path_id=plan.identifier if plan else None,
             measured_progress=plan.observed if plan else None,
             virtual_progress=float(X[6, 0]) if out.ok and len(X) == 8 else None,
@@ -431,19 +606,26 @@ class MPCCController:
             predicted_velocities=X[2:4] if out.ok else None,
             predicted_commands=X[4:6, 1:] if out.ok else None,
             nominal_progress=out.nominal_s, solver_status=out.status, solver_iterations=out.iterations,
-            interval_regions=ids, corridor_path_id=owner.identifier if owner else None,
+            interval_regions=ids, corridor_path_id=plan.identifier if plan else None,
             stopping_for_update=self._pending is not None,
             pending_path_id=self._pending.identifier if self._pending else None,
-            stopped_cycles=self._stopped_cycles, retried_from_stop=self._retrying,
-            transitioning=bridge is not None,
-            transition_steps=len(bridge.intervals) if bridge else 0,
-            join_progress=bridge.join_s if bridge else None,
-            direct_failure=bridge.direct_failure if bridge else None,
-            previous_intervals=bridge.old_count if bridge else 0,
+            stopped_cycles=self._stop_count, retried_from_stop=self._stage == "STOPPED_RETRY",
+            update_attempt_stage=self._stage,
+            direct_reject_reason=self._pending_reason,
+            stopped_retry_reason=self._pending_reason if self._stage == "STOPPED_RETRY" else None,
+            braking_start_speed=self._brake_speed if self._mode is Mode.BRAKING else None,
+            measured_speed=self._measured,
+            brake_acceleration_limit=min(cfg.brake_decel, self._brake_limit()),
+            estimated_stopping_distance=self._stop_distance,
+            remaining_old_path_length=self._remaining,
+            stop_confirm_count=self._stop_count,
+            replan_request_id=self._replan.request_id if self._replan else None,
+            replan_request_reason=self._replan.reason if self._replan else None,
             max_dynamics_residual=out.max_dynamics_residual, max_hard_residual=out.max_hard_residual,
-            min_corridor_margin=out.min_corridor_margin, geometry_verified=out.ok and plan is not None,
+            min_corridor_margin=out.min_corridor_margin, geometry_verified=out.ok and self._chain is not None,
             solve_ms=self._solve_ms or None, step_ms=self._elapsed(), fallback=self._fallback,
             warm_start_enabled=out.warm_started, finished=self._finished, goal_confirm_count=self._goal_count)
-        return ControlResult(velocity, yaw_rate, out.ok and not error, self._finished,
+        return ControlResult(velocity, yaw_rate, out.ok and not error and self._accepted, self._finished,
                              plan.path.length - plan.observed if plan else None, out.ok,
-                             reason, self.last_debug)
+                             reason, self.last_debug, mode=self._mode.name,
+                             replan_request=self._replan_event)

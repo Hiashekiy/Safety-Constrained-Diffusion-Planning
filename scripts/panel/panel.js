@@ -295,25 +295,21 @@ function drawTrack(ctx, track, css_size) {
   if (track.prediction && track.prediction.length > 1) {
     strokePolyline(ctx, track.prediction, css_size, '#f59e0b');
   }
-  if (track.transition) {
+  var stop = track.switch && track.switch.stop;
+  if (stop) {
     ctx.save();
     ctx.font = 'bold 12px sans-serif';
     ctx.textBaseline = 'middle';
-    [['switch', '交接', '#7c3aed'], ['join', '接入', '#0f766e']].forEach(function (entry) {
-      var point = track.transition[entry[0]];
-      if (!point) return;
-      var pt = metresToPixels(point[0], point[1], css_size);
-      ctx.fillStyle = entry[2];
-      ctx.strokeStyle = '#fff';
-      ctx.lineWidth = 3;
-      ctx.beginPath();
-      ctx.arc(pt[0], pt[1], 4.5, 0, Math.PI * 2);
-      ctx.stroke();
-      ctx.fill();
-      var y = pt[1] + (entry[0] === 'switch' ? -14 : 14);
-      ctx.strokeText(entry[1], pt[0] + 6, y);
-      ctx.fillText(entry[1], pt[0] + 6, y);
-    });
+    var pt = metresToPixels(stop[0], stop[1], css_size);
+    ctx.fillStyle = '#7c3aed';
+    ctx.strokeStyle = '#fff';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.arc(pt[0], pt[1], 4.5, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.fill();
+    ctx.strokeText('停稳点', pt[0] + 6, pt[1] - 12);
+    ctx.fillText('停稳点', pt[0] + 6, pt[1] - 12);
     ctx.restore();
   }
   if (track.position) {
@@ -837,7 +833,7 @@ function trackFrame() {
     if (steps[j].w === 1) swaps.push(steps[j].p);
   }
   return { position: step.p, prediction: step.pred || [], trail: trail,
-           outside: outside, swaps: swaps, transition: step.transition };
+           outside: outside, swaps: swaps, switch: step.switch };
 }
 
 function updateTrackInfo() {
@@ -852,8 +848,9 @@ function updateTrackInfo() {
     ' · 预测硬裕度 ' + clearance + ' m' +
     (typeof step.a === 'number' ? ' · 虚拟推进速度 ' + formatNumber(step.a, 2) + ' m/s' : '') +
     (step.w === 1 ? ' · 换路' : '') +
-    (step.stopping ? ' · 换路制动中' : step.retried ? ' · 停稳后重试 ' + step.reason :
-      step.transition_steps ? ' · 换路过渡中' : ' · ' + step.reason) +
+    (step.mode === 'BRAKING' ? ' · 沿旧轨迹制动' :
+      step.mode === 'REPLANNING' ? ' · 已停稳等待重新规划' :
+      step.retried ? ' · 停稳后接入 ' + step.reason : ' · ' + step.reason) +
     ' · t=' + formatNumber(index * dt, 2) + ' s' +
     ' · 速度 ' + formatNumber(Math.hypot(step.v[0], step.v[1]), 2) + ' m/s' +
     ' · 进度 ' + formatNumber(step.s, 2) + ' m' +
@@ -944,7 +941,7 @@ function liveFrame() {
     trail: state.live.trail,
     position: state.live.position,
     prediction: state.live.prediction,
-    transition: state.live.transition,
+    switch: state.live.switch,
     swaps: state.live.swaps,
     outside: [],
     regions: state.live.regions
@@ -1011,7 +1008,7 @@ async function pollLive() {
   if (data.trail && data.trail.length) state.live.trail = state.live.trail.concat(data.trail);
   state.live.position = data.position;
   state.live.prediction = data.prediction || [];
-  state.live.transition = data.transition;
+  state.live.switch = data.switch;
   state.live.swaps = (data.swaps || []).map(function (s) { return s.p; });
   state.live.running = !!data.running;
   state.live.status = data.status;

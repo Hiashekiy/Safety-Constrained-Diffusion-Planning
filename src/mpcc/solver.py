@@ -665,44 +665,6 @@ def _linearisation_check(
 # ---------------------------------------------------------------------------
 
 
-@dataclass(frozen=True)
-class JoinTarget:
-    position: np.ndarray
-    tangent: np.ndarray
-    speed: float
-
-    def bounds(self, cfg):
-        # The forward component is a decision variable, bounded by the profile.
-        t = self.tangent
-        return (np.array([t, [-t[1], t[0]]]),
-                np.array([0., -cfg.transition_lateral_tol]),
-                np.array([self.speed, cfg.transition_lateral_tol]))
-
-
-def _transition_cost(qp, k, N, cfg, join):
-    E = np.eye(6)
-    if k == N:
-        Q = np.zeros((6, 6))
-        q = np.zeros(6)
-        for axis in (0, 1):
-            _add_term(Q, q, None, None, None, cfg.q_g, E[axis], None, join.position[axis])
-            _add_term(Q, q, None, None, None, cfg.q_gv, E[2+axis], None,
-                      join.tangent[axis] * join.speed)
-            _add_term(Q, q, None, None, None, cfg.q_gc, E[4+axis]-E[2+axis], None, 0.)
-    else:
-        # Penalize acceleration and command slew without pulling towards the
-        # new path before reaching the overlap.
-        diff = E[4:6] - E[2:4]
-        w = 2 * cfg.q_a / cfg.tau**2
-        Q = w * diff.T @ diff
-        q = np.zeros(6)
-        qp.set("S", w * diff, k)
-        qp.set("R", (w + 2 * cfg.q_u / cfg.dt**2) * np.eye(2), k)
-        qp.set("r", np.zeros(2), k)
-    qp.set("Q", Q, k)
-    qp.set("q", q, k)
-
-
 def solve_hold(
     x_init: np.ndarray,
     plan: Optional[RegionPlan],
@@ -715,13 +677,12 @@ def solve_hold(
     cfg: ControllerConfig,
     remaining_ms: float,
     verify_geometry: bool,
-    join: Optional[JoinTarget] = None,
     cache=None,
 ) -> SolveOutcome:
-    """Horizontal QP shared by braking, hover and finite-horizon handovers."""
+    """Horizontal QP shared by hover and braking along the committed path."""
 
     started = time.perf_counter()
-    N = len(plan.interval_regions) if join is not None else int(cfg.horizon)
+    N = int(cfg.horizon)
     nx, nu = 6, 2
     x_init = np.asarray(x_init, dtype=float).reshape(-1)[:nx]
     if verify_geometry and (plan is None or corridor is None):
@@ -736,7 +697,7 @@ def solve_hold(
         width = 1
         for ids in plan.stage_regions[1:]:
             width = max(width, sum(corridor.regions[i].size for i in ids))
-    ng = 4 * m + width + (2 if join is not None else 0)
+    ng = 4 * m + width
     A, B = _model6(cfg)
 
     use_warm = bool(
@@ -756,9 +717,6 @@ def solve_hold(
 
     hold_weight = cfg.w_terminal_scale
     for k in range(N + 1):
-        if join is not None:
-            _transition_cost(qp, k, N, cfg, join)
-            continue
         Q = np.zeros((6, 6))
         q = np.zeros(6)
         R = np.zeros((2, 2))
@@ -820,10 +778,6 @@ def solve_hold(
             row = _fill_velocity_rows(Dn, ug, cfg, directions, cos_facet, row)
             if verify_geometry:
                 row = _fill_corridor_rows(Dn, ug, corridor, plan.stage_regions[k], row)
-        if join is not None and k == N:
-            rotation, lo, hi = join.bounds(cfg)
-            Dn[-2:, 2:4] = rotation
-            lg[-2:], ug[-2:] = lo, hi
         qp.set("C", Dn, k)
         if k < N:
             qp.set("D", C, k)
@@ -836,9 +790,6 @@ def solve_hold(
         else:
             lbx = np.full(6, -_BIG)
             ubx = np.full(6, _BIG)
-        if join is not None and k == N:
-            lbx[:2] = join.position - cfg.transition_position_tol
-            ubx[:2] = join.position + cfg.transition_position_tol
         qp.set("lbx", lbx, k)
         qp.set("ubx", ubx, k)
         if command_box is not None and k >= 1:
@@ -897,14 +848,6 @@ def solve_hold(
         B,
         verify_geometry,
     )
-    if join is not None and outcome.ok:
-        rotation, lo, hi = join.bounds(cfg)
-        speed = rotation @ states[2:4, -1]
-        residual = max(float(np.max(np.abs(states[:2, -1] - join.position))) - cfg.transition_position_tol,
-                       float(np.max(lo - speed)), float(np.max(speed - hi)))
-        outcome.max_hard_residual = max(outcome.max_hard_residual, residual)
-        if residual > cfg.residual_tol:
-            return SolveOutcome(False, Reason.HARD_VIOLATION, "terminal join residual")
     outcome.status = status
     outcome.iterations = iterations
     outcome.elapsed_ms = _elapsed_ms(started)
