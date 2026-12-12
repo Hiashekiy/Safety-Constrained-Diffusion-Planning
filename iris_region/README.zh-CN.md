@@ -42,9 +42,10 @@ iris_region/                    项目目录
 
 ## 环境安装
 
-`third_party/ray_iris/` 不在这个树里：部署快照位于工作区根目录，与本项目目录 `iris_region/`
-平级；它由本项目的 `tools/build_vendored_snapshot.py` 生成，改库之后重跑该脚本同步，
-`--check` 只报告漂移不写盘。
+`third_party/iris_region/` 不在这个树里：它是工作区实际运行的部署副本，内容是从打包好的
+wheel（`dist/iris_region-1.1.0-py3-none-any.whl`）解出的 `iris_region` 包，由
+`src/safety_diffusion/sampling/ray_iris_adapter.py` 导入。与它并列的 `third_party/ray_iris/`
+是冻结的单算法参照快照，由 `tools/build_vendored_snapshot.py` 生成，`--check` 只报告漂移不写盘。
 
 本文所有测量都在 Python 3.10 下完成。命令都在项目目录 `iris_region/` 下执行。要从别处导入
 这个包，请把项目目录 `iris_region/` 加进 `PYTHONPATH`，而不是它的父目录：里层同名的
@@ -208,8 +209,11 @@ $2 \times 2.0 / 128$ m。`predict_regions` 收到的是已经切好的 patch，�
   确认内容已被这两份承载（md5 一致）之后删除。
 - 训练脚本与库都不再保存逐轮权重：只写 best，另外 `ray_center/train.py` 每
   `train.save_every` 轮覆盖一份 `last` 快照，微调留下的就是这一份。
-- `third_party/ray_iris/` 是主项目通过
-  `src/safety_diffusion/sampling/ray_iris_adapter.py` 导入的部署副本。它是生成的，不要手改：
+- `third_party/iris_region/` 是主项目通过
+  `src/safety_diffusion/sampling/ray_iris_adapter.py` 导入的部署副本，内容就是 wheel 里的包；
+  换版本要重新解包，不要就地改文件。
+- `third_party/ray_iris/` 是冻结的 ray 单算法参照快照，几何测试仍然导入它的 `rays` 模块，
+  因此保留。它是生成的，不要手改：
 
 ```bash
 python tools/build_vendored_snapshot.py           # 重新生成

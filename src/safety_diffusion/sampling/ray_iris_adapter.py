@@ -1,9 +1,9 @@
-"""Adapter around the vendored ray_iris package (third_party/ray_iris).
+"""Adapter around the packaged iris_region library (third_party/iris_region).
 
 Same contract as NeuralIRISAdapter: crop a metric patch around a station, resample it to
 the patch size the network was trained on, and map the pixel-space ellipse and
-half-spaces back to metres. Only the backend changes: ray_iris scores 32 rays through the
-patch centre and decodes the ellipse centre as cand[argmax(pi)].
+half-spaces back to metres. Only the backend changes: the ray-centre algorithm scores 32
+rays through the patch centre and decodes the ellipse centre as cand[argmax(pi)].
 
 make_iris_adapter is the single entry point the pipeline scripts use. The default backend
 is ray_iris, the ray-initialised model. Set GAUGE_IRIS_BACKEND=neural_iris, or pass
@@ -20,12 +20,15 @@ import numpy as np
 
 from ..geometry.batch import (areas_batch, contains_batch, pad_halfspaces, patches_batch,
                               vertices_from_halfspaces_batch)
-from ..geometry.halfspaces import AREA_EPS, axes_from_matrices
+from ..geometry.halfspaces import AREA_EPS
 from .neural_iris_adapter import NeuralIRISAdapter, NeuralIRISError, NeuralIRISRegion, _find_dir
 
-_RAY_IRIS = _find_dir("third_party/ray_iris")
-if str(_RAY_IRIS.parent) not in sys.path:
-    sys.path.insert(0, str(_RAY_IRIS.parent))
+_IRIS_REGION_ROOT = _find_dir("third_party/iris_region")
+if str(_IRIS_REGION_ROOT) not in sys.path:
+    sys.path.insert(0, str(_IRIS_REGION_ROOT))
+
+ALGORITHM = "ray_center"
+"""The iris_region algorithm this adapter runs."""
 
 BACKEND_ENV = "GAUGE_IRIS_BACKEND"
 BACKENDS = ("neural_iris", "ray_iris")
@@ -34,10 +37,10 @@ DEFAULT_BACKEND = "ray_iris"
 
 
 class RayIRISAdapter(NeuralIRISAdapter):
-    """Crop a metric patch, run ray_iris, return metre-scale safe regions.
+    """Crop a metric patch, run iris_region, return metre-scale safe regions.
 
     The crop, the metric conversion and the polygon construction are inherited from
-    NeuralIRISAdapter; __init__ swaps the batch backend and infer re-words the failures.
+    NeuralIRISAdapter; __init__ loads the region predictor and infer re-words the failures.
     """
 
     def __init__(
@@ -53,10 +56,19 @@ class RayIRISAdapter(NeuralIRISAdapter):
         self.patch_size = int(patch_size)
         self.device = device
         try:
-            import ray_iris
+            import iris_region
         except Exception as exc:  # pragma: no cover - import guard
-            raise NeuralIRISError(f"ray_iris is not importable: {exc!r}") from exc
-        self._batch = ray_iris.infer_ray_region_batch
+            raise NeuralIRISError(
+                f"iris_region is not importable from {_IRIS_REGION_ROOT}: {exc!r}") from exc
+        try:
+            self._predictor = iris_region.load_predictor(
+                ALGORITHM, checkpoint=model_path, device=device)
+        except Exception as exc:  # pragma: no cover - weight guard
+            raise NeuralIRISError(f"iris_region cannot load {ALGORITHM}: {exc!r}") from exc
+        if self._predictor.patch_size != self.patch_size:
+            raise NeuralIRISError(
+                f"iris_region {ALGORITHM} runs patch_size {self._predictor.patch_size}, "
+                f"not {self.patch_size}")
         self.model_path = model_path
 
     def infer(
@@ -69,10 +81,10 @@ class RayIRISAdapter(NeuralIRISAdapter):
     ) -> List[NeuralIRISRegion]:
         """One safe region per station, in metres.
 
-        ray_iris returns (A, b, P, c) in patch pixels: A is divided by the cell size, b is
-        shifted by A @ origin, and the centre becomes origin + cell * c, with origin the
-        lower-left corner of the crop. Vertices come from the pairwise line intersections
-        of the halfspaces. A station whose halfspaces are unusable raises
+        iris_region returns Regions in patch cells: the halfspaces are divided by the cell
+        size, their bias is shifted by A @ origin, and the centre becomes origin + cell * c,
+        with origin the lower-left corner of the crop. Vertices come from the pairwise line
+        intersections of the halfspaces. A station whose halfspaces are unusable raises
         NeuralIRISError naming the station index; there is no fallback region because the
         crop rectangle is not a safe set.
         """
@@ -82,37 +94,44 @@ class RayIRISAdapter(NeuralIRISAdapter):
         if centres_m.size == 0:
             return []
         patches = patches_batch(blocked, resolution_m, centres_m, self.crop_m, self.patch_size)
-        a_mat, b_vec, p_mat, c_pix = self._batch(
-            patches, patch_size=self.patch_size, device=self.device, model_path=self.model_path
-        )
+        regions = self._predictor.predict_regions(patches, batch_size=batch_size)
+        if len(regions) != len(centres_m):
+            raise NeuralIRISError(
+                f"iris_region returned {len(regions)} regions for {len(centres_m)} stations")
 
-        for index, (A_px, bias_px) in enumerate(zip(a_mat, b_vec)):
-            if A_px is None or bias_px is None:
+        for index, region in enumerate(regions):
+            A_cells, bias_cells = region.halfspaces
+            if A_cells is None or bias_cells is None or np.size(A_cells) == 0:
                 raise NeuralIRISError(
-                    f"station {index}: ray_iris returned no halfspaces for the crop at "
+                    f"station {index}: iris_region returned no halfspaces for the crop at "
                     f"{centres_m[index].tolist()} m"
                 )
 
         scale = self.cell_m
         origin = centres_m - 0.5 * self.crop_m
-        A_pad, bias_pad, counts = pad_halfspaces(list(zip(a_mat, b_vec)))
+        A_pad, bias_pad, counts = pad_halfspaces(
+            [(region.halfspaces[0], region.halfspaces[1]) for region in regions])
         A = A_pad / scale
         bias = bias_pad + (A @ origin[:, :, None])[..., 0]
         if not (np.all(np.isfinite(A)) and np.all(np.isfinite(bias))):
-            raise NeuralIRISError("ray_iris halfspaces are not finite")
-        c_world = origin + scale * np.stack(c_pix).astype(np.float64)
-        a_axis, b_axis, theta = axes_from_matrices(np.stack(p_mat).astype(np.float64), scale)
+            raise NeuralIRISError("iris_region halfspaces are not finite")
+        c_cells = np.stack([np.asarray(region.center_cells, dtype=np.float64).reshape(2)
+                            for region in regions])
+        c_world = origin + scale * c_cells
+        a_axis = np.array([region.semi_axis_major_cells for region in regions], dtype=np.float64) * scale
+        b_axis = np.array([region.semi_axis_minor_cells for region in regions], dtype=np.float64) * scale
+        theta = np.array([region.angle_rad for region in regions], dtype=np.float64)
         vertices, vertex_counts = vertices_from_halfspaces_batch(A, bias, counts)
         short = np.flatnonzero(vertex_counts < 3)
         if short.size:
             raise NeuralIRISError(
-                f"station {int(short[0])}: ray_iris region is not a bounded polygon")
+                f"station {int(short[0])}: iris_region region is not a bounded polygon")
         areas = areas_batch(vertices, vertex_counts)
         flat = np.flatnonzero(areas <= AREA_EPS)
         if flat.size:
             index = int(flat[0])
             raise NeuralIRISError(
-                f"station {index}: ray_iris region has non-positive area {areas[index]:.3e} m^2")
+                f"station {index}: iris_region region has non-positive area {areas[index]:.3e} m^2")
         covered = contains_batch(A, bias, counts, centres_m)
 
         return [NeuralIRISRegion(centre=c_world[i], a=float(a_axis[i]), b=float(b_axis[i]),
@@ -121,7 +140,6 @@ class RayIRISAdapter(NeuralIRISAdapter):
                                  vertices=vertices[i, :vertex_counts[i]],
                                  station_covered=bool(covered[i]))
                 for i in range(len(centres_m))]
-
 
 def iris_backend_name(backend: Optional[str] = None) -> str:
     """Resolve the backend name: argument, then GAUGE_IRIS_BACKEND, then ray_iris."""

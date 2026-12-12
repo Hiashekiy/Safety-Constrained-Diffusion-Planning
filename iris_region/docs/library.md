@@ -32,11 +32,11 @@ iris_region/                    项目目录
 └── tests/                      test_common / test_free_center / test_ray_center / test_predictor
 ```
 
-`third_party/ray_iris` 不在这个树里：部署快照位于工作区根目录，与本项目目录 `iris_region/`
-平级，由 `tools/build_vendored_snapshot.py` 从本项目生成。它只带 `common/*`、
-`ray_center/model.py`、`ray_center/features.py` 与 `region.py`，权重文件名保持
-`ray_ellipse_net_safe.pth`。改库之后重跑
-`python tools/build_vendored_snapshot.py` 同步，`--check` 只报告漂移不写盘。
+`third_party/iris_region` 是工作区实际运行的部署副本：从 `dist/` 里的 wheel 解出的完整
+`iris_region` 包，由主项目的 `ray_iris_adapter.py` 导入。与它并列的 `third_party/ray_iris`
+是冻结的 ray 单算法参照快照，由 `tools/build_vendored_snapshot.py` 从本项目生成，只带
+`common/*`、`ray_center/model.py`、`ray_center/features.py` 与 `region.py`，权重文件名保持
+`ray_ellipse_net_safe.pth`；`--check` 只报告漂移不写盘。
 
 ## 3 两套算法怎么选
 

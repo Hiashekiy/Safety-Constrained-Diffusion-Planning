@@ -1,0 +1,2 @@
+[console_scripts]
+iris-region = iris_region.cli:main

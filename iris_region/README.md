@@ -42,10 +42,12 @@ iris_region/                    project directory
 └── tests/                      test_common  test_free_center  test_ray_center  test_predictor
 ```
 
-`third_party/ray_iris/` is not part of this tree: the deployment snapshot sits at the
-workspace root as a sibling of `iris_region/`, generated from this project by
-`tools/build_vendored_snapshot.py`. Rerun that script after changing the library; `--check`
-only reports drift and writes nothing.
+`third_party/iris_region/` is not part of this tree. It is the deployed copy the workspace
+runs: the `iris_region` package extracted from the built wheel
+(`dist/iris_region-1.1.0-py3-none-any.whl`), imported by
+`src/safety_diffusion/sampling/ray_iris_adapter.py`. `third_party/ray_iris/` stays next to it as
+the frozen single-algorithm reference snapshot; `tools/build_vendored_snapshot.py` regenerates
+that snapshot, and `--check` only reports drift and writes nothing.
 
 ## Installation
 
@@ -224,8 +226,11 @@ distance. Field-by-field reference and the unit rules: [`docs/library.md`](docs/
 - Neither the training scripts nor the library keep per-epoch weights any more: only the best
   checkpoint is written, plus a `last` snapshot that `ray_center/train.py` rewrites every
   `train.save_every` epochs, which is what the fine-tune run leaves behind.
-- `third_party/ray_iris/` is the deployment copy the main project imports through
-  `src/safety_diffusion/sampling/ray_iris_adapter.py`. It is generated, not hand-edited:
+- `third_party/iris_region/` is the deployment copy the main project imports through
+  `src/safety_diffusion/sampling/ray_iris_adapter.py`; it is the package extracted from the
+  wheel, so replacing it means reinstalling the wheel, not editing files in place.
+- `third_party/ray_iris/` is the frozen ray-only reference snapshot. The geometry test still
+  imports its `rays` module, so it stays in the tree. It is generated, not hand-edited:
 
 ```bash
 python tools/build_vendored_snapshot.py           # regenerate

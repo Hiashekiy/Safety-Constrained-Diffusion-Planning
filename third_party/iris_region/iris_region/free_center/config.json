@@ -1,0 +1,30 @@
+{
+  "patch_size": 128,
+  "checkpoint": "models/free_center.pth",
+  "accelerate": {
+    "batch_size": 64,
+    "ray_workers": 8,
+    "half_precision": false
+  },
+  "train": {
+    "epochs": 100,
+    "batch_size": 512,
+    "lr": 0.0003,
+    "weight_decay": 0.0001,
+    "grad_clip": 5.0,
+    "amp": true,
+    "seed": 0,
+    "save_every": 1,
+    "split_dir": "data/iris-dataset/splits",
+    "checkpoint": "models/free_center.pth",
+    "log_root": "logs/free_center_train",
+    "eval_batch_size": 512,
+    "loss": {
+      "lambda_param": 10.0,
+      "lambda_iou": 5.0,
+      "lambda_coll": 2.0,
+      "lambda_ctr": 5.0,
+      "mask_temperature": 10.0
+    }
+  }
+}

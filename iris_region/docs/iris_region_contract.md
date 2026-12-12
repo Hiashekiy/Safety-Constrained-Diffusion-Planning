@@ -135,5 +135,5 @@ python -m iris_region benchmark --algorithm ray_center --stations 80
 2. `predict_regions` 分块结果与逐条结果一致。判据用 `precision="float64"` 跑（同一批 200 个 patch，batch_size=1 与 64 对比，差 < 1e-6）；float32 下另报一份差，只作记录不设阈——实测 float32 的差异来自 oneDNN 按 batch 形状换卷积算法，半长轴约 63 cell 的 1 ulp 就是 3.8e-6，绝对阈值 1e-6 在 float32 下对任何实现都不可达。
 3. `predict_trajectory` 在 80 个 station 上返回 80 个 Region，全部正面积，`station_inside` 全为 True。
 4. 加速证据：80 station 的 stations/s，单线程 vs 批量，CPU 与 GPU 各一份；并给出 `half_precision` 开关的影响。
-5. `third_party/ray_iris` 由融合库重新生成后，`src/safety_diffusion/sampling/ray_iris_adapter.py` 的默认后端仍然可用，与生成前在 20 个 station 上输出一致（A/bias 差 < 1e-4）。
+5. `third_party/iris_region`（wheel 解出的部署副本）作为默认后端可用，且与旧的 `third_party/ray_iris` 快照在同一批 station 上输出一致：实测 80 个真实 station 上 A、bias、中心逐位相同，用时 CPU 0.380 s 对 0.387 s、CUDA 0.043 s 对 0.045 s。
 6. `pytest iris_region/tests -q` 全绿。
