@@ -25,9 +25,6 @@ def _build_parser() -> argparse.ArgumentParser:
     plan.add_argument("--device", default="auto", help="auto, cuda or cpu")
     plan.add_argument("--model", default="standard", choices=("standard", "accelerated"),
                       help="standard: 20+80 calls, accelerated: 2+8 calls")
-    plan.add_argument("--centre-rule", default="centroid",
-                      choices=("centroid", "chebyshev_guide"),
-                      help="Gauge centre rule of every region")
     plan.add_argument("--inflation-cells", type=int, default=3,
                       help="safety inflation of the search map, in cells (3 = 0.3 m)")
     plan.add_argument("--clearance-beta", type=float, default=0.0,
@@ -62,7 +59,7 @@ def _build_parser() -> argparse.ArgumentParser:
 def _run_plan(args: argparse.Namespace) -> int:
     from .planner import GaugePlanner, PlanError
 
-    planner = GaugePlanner(device=args.device, model=args.model, centre_rule=args.centre_rule,
+    planner = GaugePlanner(device=args.device, model=args.model,
                            inflation_cells=args.inflation_cells, stations=args.stations,
                            clearance_beta=args.clearance_beta, alpha=args.alpha,
                            clearance_threshold=args.clearance_threshold,

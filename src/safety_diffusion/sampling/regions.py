@@ -66,8 +66,7 @@ def snap_stations_to_free(stations_m: np.ndarray, blocked: np.ndarray, resolutio
 def regions_from_guide_detailed(guide_m: np.ndarray, blocked: np.ndarray, adapter,
                               stations: int = ORIGINAL_REGION_COUNT, length: int = REGION_LENGTH,
                               resolution_m: float = RESOLUTION_M,
-                              snap: bool = True, on_invalid: str = "raise",
-                              centre_rule: Optional[str] = None
+                              snap: bool = True, on_invalid: str = "raise"
                               ) -> Tuple[RegionSequence, np.ndarray, List[Any]]:
     """`regions_from_guide` plus the adapter regions, one per station.
 
@@ -85,16 +84,15 @@ def regions_from_guide_detailed(guide_m: np.ndarray, blocked: np.ndarray, adapte
             )
     regions = adapter.infer(blocked, stations_m, resolution_m=resolution_m, batch_size=int(stations))
     seq = build_region_sequence(regions, length=length, on_invalid=on_invalid,
-                                stations_m=stations_m, blocked=blocked, resolution_m=resolution_m,
-                                centre_rule=centre_rule)
+                                stations_m=stations_m, blocked=blocked, resolution_m=resolution_m)
     return seq, stations_m - 0.5 * MAP_SIZE_M, list(regions)
 
 
 def regions_from_guide(guide_m: np.ndarray, blocked: np.ndarray, adapter,
                        stations: int = ORIGINAL_REGION_COUNT, length: int = REGION_LENGTH,
                        resolution_m: float = RESOLUTION_M,
-                       snap: bool = True, on_invalid: str = "raise",
-                       centre_rule: Optional[str] = None) -> Tuple[RegionSequence, np.ndarray]:
+                       snap: bool = True, on_invalid: str = "raise"
+                       ) -> Tuple[RegionSequence, np.ndarray]:
     """Return the region sequence in metres plus the 80 station positions in metres.
 
     `guide_m` is the guide trajectory in the dataset world frame (\[-5, 5\] m).
@@ -107,7 +105,7 @@ def regions_from_guide(guide_m: np.ndarray, blocked: np.ndarray, adapter,
     """
     seq, stations, _ = regions_from_guide_detailed(
         guide_m, blocked, adapter, stations=stations, length=length, resolution_m=resolution_m,
-        snap=snap, on_invalid=on_invalid, centre_rule=centre_rule)
+        snap=snap, on_invalid=on_invalid)
     return seq, stations
 
 

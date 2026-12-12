@@ -41,7 +41,7 @@ def preview_plan(result: Any, path: str | Path, dpi: int = 140,
     axes.set_aspect("equal")
     axes.set_xlabel("x / m")
     axes.set_ylabel("y / m")
-    title = (f"{result.config.get('model', '?')} · centre {result.config.get('centre_rule', '?')} · "
+    title = (f"{result.config.get('model', '?')} · "
              f"inside {result.metrics.get('inside_fraction', 0.0):.2%} · "
              f"walls {result.metrics.get('wall_hits', 0)} · "
              f"{result.metrics.get('seconds', 0.0):.1f} s")

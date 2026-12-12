@@ -109,25 +109,22 @@ def test_window_keeps_the_original_step(dataset, adapter):
     assert sample.diagnostics["trajectory_points"] == len(traj_m)
 
 
-def test_region_centres_are_two_stage_chebyshev_centres(dataset, adapter):
-    """Original regions and overlaps alike: largest inscribed circle, guide point as tie break."""
+def test_region_centres_are_the_area_centroid_with_a_positive_margin(dataset, adapter):
+    """Original regions and overlaps alike: the polygon's own area centroid."""
     from safety_diffusion.data.gauge_dataset import build_gauge_sample
-    from safety_diffusion.geometry.chebyshev import chebyshev_centre
+    from safety_diffusion.geometry.halfspaces import centroid, vertices_of_halfspaces
 
-    sample = build_gauge_sample(0, 0, dataset=dataset, adapter=adapter,
-                               centre_rule="chebyshev_guide")
-    stations = sample.stations_m / 5.0            # metres [-5, 5] -> unit box
-    assert sample.diagnostics["centre_rule"] == "chebyshev_guide"
-    assert sample.diagnostics["chebyshev_radius_min"] > 0.0
+    sample = build_gauge_sample(0, 0, dataset=dataset, adapter=adapter)
+    assert sample.diagnostics["radius_kind"] == "centroid_margin"
+    assert sample.diagnostics["min_offset"] > 0.0
     assert np.allclose(sample.centre[-1], sample.centre[-2])
 
     for k in (0, 1, 2, 40, 157, 158):
-        q = stations[k // 2] if k % 2 == 0 else 0.5 * (stations[k // 2] + stations[k // 2 + 1])
         edges = sample.mask[k]
-        centre, radius, _ = chebyshev_centre(sample.A[k][edges], sample.bias[k][edges], q)
-        assert np.allclose(sample.centre[k], centre, atol=1e-9)
-        offsets = sample.bias[k][edges] - sample.A[k][edges] @ centre
-        assert offsets.min() >= radius - 1e-9
+        expected = centroid(vertices_of_halfspaces(sample.A[k][edges], sample.bias[k][edges]))
+        assert np.allclose(sample.centre[k], expected, atol=1e-9)
+        offsets = sample.bias[k][edges] - sample.A[k][edges] @ expected
+        assert offsets.min() > 0.0
 
     # every centre of the whole sequence keeps a strictly positive margin
     offsets = sample.bias - np.einsum("nmk,nk->nm", sample.A, sample.centre)
@@ -140,8 +137,8 @@ def test_region_centres_default_to_the_area_centroid(dataset, adapter):
     from safety_diffusion.geometry.halfspaces import centroid, vertices_of_halfspaces
 
     sample = build_gauge_sample(0, 0, dataset=dataset, adapter=adapter)
-    assert sample.diagnostics["centre_rule"] == "centroid"
     assert sample.diagnostics["radius_kind"] == "centroid_margin"
+    assert sample.diagnostics["min_offset"] > 0.0
     for k in (0, 1, 2, 40, 157, 158):
         edges = sample.mask[k]
         expected = centroid(vertices_of_halfspaces(sample.A[k][edges], sample.bias[k][edges]))

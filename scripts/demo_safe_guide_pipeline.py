@@ -119,9 +119,12 @@ def run_pair(args, mid: int, traj: int, policy) -> dict:
         seq, stations_m = regions_from_guide(smoothed - 5.0, blocked, adapter,
                                             stations=args.stations, on_invalid="copy_previous")
         A, bias, centre, mask = regions_to_unit_box(seq)
+        margins = np.asarray(seq.radius, dtype=np.float64)
+        margins = margins[np.isfinite(margins)]
         trace.update({"search": info, "guide": guide, "path_m": path_m,
                       "smoothed_m": smoothed, "stations_m": stations_m,
                       "regions": (A, bias, centre, mask),
+                      "radius_median_m": float(np.median(margins)) if margins.size else float("nan"),
                       "valid": bool(seq.valid),
                       "diagnostics": {k: (v if isinstance(v, (int, float, str)) else str(v))
                                       for k, v in seq.diagnostics.items()}})
@@ -151,7 +154,7 @@ def run_pair(args, mid: int, traj: int, policy) -> dict:
         "search": trace["search"],
         "regions_valid": trace["valid"],
         "region_area_median_m2": float(trace["diagnostics"]["original_area_median"]),
-        "region_radius_median_m": float(trace["diagnostics"]["chebyshev_radius_median"]),
+        "region_radius_median_m": trace["radius_median_m"],
         "region_min_offset_m": float(trace["diagnostics"]["min_offset"]),
     }
 

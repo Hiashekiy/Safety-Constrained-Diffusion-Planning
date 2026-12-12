@@ -94,10 +94,10 @@ def test_batched_sequence_matches_the_scalar_sequence():
     blocked = np.zeros((100, 100), dtype=np.uint8)
     fast = gr.build_region_sequence(regions, length=160, on_invalid="raise",
                                     stations_m=stations, blocked=blocked,
-                                    resolution_m=0.1, centre_rule="centroid")
+                                    resolution_m=0.1)
     slow = gr._build_region_sequence_scalar(regions, length=160, on_invalid="raise",
                                            stations_m=stations, blocked=blocked,
-                                           resolution_m=0.1, centre_rule="centroid")
+                                           resolution_m=0.1)
     assert np.array_equal(fast.A, slow.A)
     assert np.array_equal(fast.bias, slow.bias)
     assert np.array_equal(fast.mask, slow.mask)

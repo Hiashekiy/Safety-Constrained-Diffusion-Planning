@@ -7,8 +7,9 @@ import pytest
 import torch
 
 from safety_diffusion.data.gauge_dataset import GaugePolygonSample
-from safety_diffusion.gauge import (CONSTRAINED_LAMBDA, GUIDANCE_STEPS, NUM_TIMESTEPS,
-                                    constrained_timesteps, diffusion_schedule, gauge_values)
+from safety_diffusion.gauge import (CONSTRAINED_LAMBDA, GUIDANCE_STEPS, LATENT_NOISE_SCALE,
+                                    NUM_TIMESTEPS, constrained_timesteps, diffusion_schedule,
+                                    gauge_values)
 from safety_diffusion.models import GaugeDiPPERPolicy
 from safety_diffusion.training import TrainConfig, collate_samples, train, train_step
 from safety_diffusion.training.noise_step import build_gauge_step
@@ -280,18 +281,20 @@ def test_load_side_branch_rejects_base_and_unknown_parameters(tmp_path):
             for name, tensor in policy.state_dict().items() if not name.startswith("base.")}
 
     with_base = tmp_path / "with_base.pt"
-    torch.save({"state_dict": {**good, "base.timestep_scale": torch.zeros(1)}}, with_base)
+    torch.save({"state_dict": {**good, "base.timestep_scale": torch.zeros(1)},
+                "latent_noise_scale": LATENT_NOISE_SCALE}, with_base)
     with pytest.raises(ValueError, match="base"):
         policy.load_side_branch(with_base)
 
     unknown = tmp_path / "unknown.pt"
-    torch.save({"state_dict": {**good, "bogus": torch.zeros(1)}}, unknown)
+    torch.save({"state_dict": {**good, "bogus": torch.zeros(1)},
+                "latent_noise_scale": LATENT_NOISE_SCALE}, unknown)
     with pytest.raises(ValueError, match="unexpected"):
         policy.load_side_branch(unknown)
 
     incomplete = tmp_path / "incomplete.pt"
     trimmed = dict(list(good.items())[:-1])
-    torch.save({"state_dict": trimmed}, incomplete)
+    torch.save({"state_dict": trimmed, "latent_noise_scale": LATENT_NOISE_SCALE}, incomplete)
     with pytest.raises(ValueError, match="missing"):
         policy.load_side_branch(incomplete)
 
@@ -302,7 +305,8 @@ def test_side_branch_checkpoint_carries_no_lambda_metadata(tmp_path):
     path = policy.save_side_branch(tmp_path / "side.pt")
     payload = torch.load(str(path), map_location="cpu", weights_only=True)
     assert "lambda_max" not in payload
-    assert set(payload) == {"state_dict"}
+    assert set(payload) == {"state_dict", "latent_noise_scale"}
+    assert payload["latent_noise_scale"] == pytest.approx(LATENT_NOISE_SCALE)
     assert _policy().load_side_branch(path) is None
 
 

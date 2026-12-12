@@ -80,19 +80,19 @@ def test_detailed_sequence_stays_verifiable():
     seq, _, _ = regions_from_guide_detailed(_guide(), blocked, StubAdapter(),
                                             on_invalid="copy_previous")
     assert seq.valid
-    assert seq.diagnostics["centre_rule"] == "centroid"
+    assert seq.diagnostics["radius_kind"] == "centroid_margin"
+    assert seq.diagnostics["min_offset"] > 0.0
     assert seq.diagnostics["copied_regions"] == 0
 
-def test_the_centroid_rule_uses_the_area_centroid_and_its_margin():
-    """The alternative centre rule must be the centroid, not a Chebyshev centre."""
+def test_the_centres_are_the_area_centroid_and_its_margin():
+    """The centre is the polygon's area centroid and the radius its boundary distance."""
     from safety_diffusion.geometry.halfspaces import centroid
 
     blocked = np.zeros((100, 100), dtype=np.uint8)
-    seq, stations, _ = regions_from_guide_detailed(_guide(), blocked, StubAdapter(),
-                                                   centre_rule="centroid")
+    seq, stations, _ = regions_from_guide_detailed(_guide(), blocked, StubAdapter())
 
-    assert seq.diagnostics["centre_rule"] == "centroid"
     assert seq.diagnostics["radius_kind"] == "centroid_margin"
+    assert seq.diagnostics["min_offset"] > 0.0
     for region in seq.regions[:80]:
         assert np.allclose(region.centre, centroid(region.vertices), atol=1e-9)
         offsets = region.bias - region.A @ region.centre
@@ -118,34 +118,32 @@ class TriangleAdapter:
         return regions
 
 
-def test_the_two_centre_rules_differ_but_keep_the_polygons():
+def test_the_centroid_margin_undercuts_the_inscribed_circle():
+    """A triangle's centroid is not its incenter, so its margin is below the inradius."""
     blocked = np.zeros((100, 100), dtype=np.uint8)
-    cheb, _, _ = regions_from_guide_detailed(_guide(), blocked, TriangleAdapter(),
-                                             centre_rule="chebyshev_guide")
-    cent, _, _ = regions_from_guide_detailed(_guide(), blocked, TriangleAdapter(),
-                                             centre_rule="centroid")
+    seq, _, _ = regions_from_guide_detailed(_guide(), blocked, TriangleAdapter())
 
-    assert np.array_equal(cheb.A, cent.A)
-    assert np.array_equal(cheb.bias, cent.bias)
-    assert np.array_equal(cheb.mask, cent.mask)
-    # the largest inscribed circle sits off the centroid in a triangle
-    assert not np.allclose(cheb.centre, cent.centre)
-    for region in cent.regions[:80]:
-        assert np.all(region.bias - region.A @ region.centre > 0.0)
+    for region in seq.regions[:80]:
+        vertices = region.vertices
+        # a triangle's area centroid is the mean of its vertices
+        assert np.allclose(region.centre, vertices.mean(axis=0), atol=1e-9)
+        offsets = region.bias - region.A @ region.centre
+        assert offsets.min() > 0.0
+        assert region.radius == pytest.approx(float(offsets.min()))
+        sides = np.linalg.norm(np.roll(vertices, -1, axis=0) - vertices, axis=1)
+        inradius = region.area / (0.5 * sides.sum())
+        assert region.radius < inradius
 
 
-def test_the_chebyshev_rule_needs_stations():
-    from safety_diffusion.geometry.regions import RegionValidityError, build_region_sequence
-
+def test_the_diagnostics_carry_only_the_frozen_keys():
+    """One centre rule is left, so no rule-selection key survives in diagnostics."""
     blocked = np.zeros((100, 100), dtype=np.uint8)
-    regions = TriangleAdapter().infer(blocked, _stations_map_frame(), resolution_m=0.1)
-    with pytest.raises(RegionValidityError):
-        build_region_sequence(regions, on_invalid="raise", centre_rule="chebyshev_guide")
-    with pytest.raises(ValueError):
-        build_region_sequence(regions, on_invalid="raise", centre_rule="ellipse")
+    seq, _, _ = regions_from_guide_detailed(_guide(), blocked, StubAdapter())
 
-
-def _stations_map_frame() -> np.ndarray:
-    from safety_diffusion.sampling.stations import fixed_count_stations
-
-    return fixed_count_stations(_guide() + 5.0, 80)
+    assert set(seq.diagnostics) == {
+        "radius_kind", "edges_max", "failed_regions", "unverified_regions", "copied_regions",
+        "overlap_count", "original_area_median", "overlap_area_median", "overlap_area_min",
+        "min_offset"}
+    assert seq.diagnostics["radius_kind"] == "centroid_margin"
+    assert seq.diagnostics["min_offset"] == pytest.approx(
+        float(min((r.bias - r.A @ r.centre).min() for r in seq.regions)))

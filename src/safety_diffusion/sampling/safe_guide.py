@@ -42,7 +42,7 @@ def _import_field_guided_search():
 
 
 def inflate_occupancy(blocked: np.ndarray, cells: int = DEFAULT_INFLATION_CELLS) -> np.ndarray:
-    """Dilate the obstacles by `cells` cells in the Chebyshev metric.
+    """Dilate the obstacles by `cells` cells in the L-infinity metric.
 
     Repeated 8-connected dilation of radius n equals a square structuring element
     of side 2n+1, which is what "stay 0.3 m away from a wall" means on this grid.

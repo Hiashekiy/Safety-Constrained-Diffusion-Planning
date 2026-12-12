@@ -93,22 +93,22 @@ sample rejected: the guide trajectory produced no usable safe regions
 - 配对状态为 `unresolved` 或 `map_used` 上仍有撞墙点的样本，在 `build_gauge_sample` 中抛 `InvalidMapPairError`，不会进入训练集；`wall_hits` 现在把地图外的点直接计为碰撞，不再裁剪到边界。
 - 逆映射把非有限输入（NaN）纳入无效判定，`broadcast_lambda` 要求 $\lambda>0$ 或 $+\infty$。
 
-## 4. 中心规则：面积质心（默认）/ V1 两阶段 Chebyshev（可选）
+## 4. 中心规则：多边形面积质心
 
-当前默认规则是**多边形面积质心**：`centre_rule` 缺省即 `"centroid"`，原始区域与交集都取各自多边形的质心，参考点与引导点无关。下面这一段记录 V1 两阶段 Chebyshev 口径的实现细节，用 `centre_rule="chebyshev_guide"` 时仍然生效。
+中心只有一条规则：原始区域与交集都取各自多边形的**面积质心**，参考点只由几何决定，与引导点无关。`geometry/regions.py` 的 `build_region_sequence` 在收到 `stations_m` 时按质心重算全部 160 个区域中心，`Region.radius` 取该中心到各边的真实余量 $\min_j (b_{ij}-a_{ij}^{\top}c_i)$，`diagnostics["radius_kind"]` 记为 `"centroid_margin"`；不给 `stations_m` 时保留适配器给出的中心，`radius_kind` 为 `"none"`。
 
-V7 文档写的是「不通过 Chebyshev Center 或最大面积内接椭圆重新计算中心，原始区域沿用预测椭圆中心、交集使用面积质心」。V1 的两阶段 Chebyshev 方案对原始区域与交集统一适用：
+V7 文档写的是「不计算中心，原始区域沿用预测椭圆中心、交集使用面积质心」。实现走的是质心这一条；原先可选的「最大内接圆 + 引导点靠拢」两阶段规则对原始区域与交集统一适用，现已整体删除。下面两行是它当时的定义，保留用于对照历史数据：
 
 1. 第一阶段求最大内接圆：$\max_{c_i,r_i} r_i$ s.t. $a_{ij}^{\top}c_i+r_i\le b_{ij}$（法向量已归一化），得 $r_i^*$；
 2. 第二阶段在 $C_i^*=\{c:a_{ij}^{\top}c+r_i^*\le b_{ij}\}$ 中取 $c_i=\arg\min_{c\in C_i^*}\|c-q_i\|_2^2$，$q_i$ 为对应引导轨迹点：原始区域用自身站点，交集用相邻两站点中点。
 
-实现位置 `geometry/chebyshev.py`：两个阶段都用枚举精确求解，不依赖迭代求解器。第一阶段的最优点是 $(c_x,c_y,r)$ 可行多面体的顶点（三个约束同时紧），枚举三元组即可；第二阶段是 $q_i$ 到凸集 $C_i^*$ 的投影，候选只有 $q_i$ 本身（若在 $C_i^*$ 内）、$q_i$ 在各约束直线上的投影、以及约束直线的两两交点。中心只由多边形几何决定，引导点只在圆心不唯一时消除任意性；多边形本身不变，因此安全集不变，且每个中心的边界距离 $d_{ij}=b_{ij}-a_{ij}^{\top}c_i$ 都不小于 $r_i^*$。最大内接圆半径 $\le 0$（空多边形或退化多边形）时显式拒绝该区域。
+求解实现当时放在 `geometry/` 下的独立模块，两个阶段都用枚举精确求解，不依赖迭代求解器；该模块与 `tests/` 下对应测试已一并删除，`geometry/__init__.py` 不再导出这些求解器，`build_region_sequence` 与 `regions_from_guide_detailed` 也不再有规则形参。多边形本身从来没有被任何中心规则改动，因此安全集不变。
 
-`RegionSequence` 新增 `radius` 数组（Chebyshev 口径下是每个区域的 $r_i^*$，质心口径下是质心到边界的最小距离，未启用任何规则时为 $0$），`diagnostics` 新增 `chebyshev_radius_min`、`chebyshev_radius_median`、`stage2_moved`、`guide_distance_median`、`guide_distance_max`（这些只在 Chebyshev 口径下写入），`centre_rule` 取 `"centroid"`、`"chebyshev_guide"` 或 `"adapter"`，`radius_kind` 相应取 `"centroid_margin"` 或 `"chebyshev"`。
+`RegionSequence` 的 `radius` 数组在质心口径下是质心到边界的最小距离，未提供 `stations_m` 时为 $0$。`diagnostics` 现行键只有 `radius_kind`、`edges_max`、`failed_regions`、`unverified_regions`、`copied_regions`、`overlap_count`、`original_area_median`、`overlap_area_median`、`overlap_area_min`、`min_offset`。
 
-在现有 3252 条缓存样本上只替换中心点（多边形、标签、训练配置都不变）实测：
+下面这组实测记录的是两阶段规则尚未删除时的对照，只替换中心点（多边形、标签、训练配置都不变），保留作历史数据：
 
-| 指标 | 旧规则（椭圆中心 / 交集质心） | 两阶段 Chebyshev |
+| 指标 | 旧规则（椭圆中心 / 交集质心） | 两阶段规则（已移除） |
 |---|---|---|
 | 中心序列抖动均值 | $0.081\ \mathrm{m}$ | $0.232\ \mathrm{m}$ |
 | 中心抖动变大的样本 | — | $3252/3252$ |

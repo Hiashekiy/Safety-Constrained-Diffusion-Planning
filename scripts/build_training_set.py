@@ -84,8 +84,6 @@ def main() -> int:
     parser.add_argument("--pairs-csv", type=Path, default=PAIRING_CSV,
                         help="pairing table to read the (map, trajectory) pairs from")
     parser.add_argument("--progress-every", type=int, default=50)
-    parser.add_argument("--centre-rule", choices=("centroid", "chebyshev_guide"), default=None,
-                        help="Gauge centre rule; the default is the library default (area centroid)")
     args = parser.parse_args()
 
     if args.resume and args.cache_dir is None:
@@ -148,7 +146,6 @@ def main() -> int:
             return
         meta = {
             "complete": complete,
-            "centre_rule": "centroid" if args.centre_rule is None else args.centre_rule,
             "schedule": phase_table(),
             "samples": kept,
             "pairs": kept_pairs,
@@ -177,8 +174,7 @@ def main() -> int:
             continue
 
         try:
-            sample = build_gauge_sample(mid, k, dataset=dataset, adapter=adapter,
-                                        centre_rule=args.centre_rule)
+            sample = build_gauge_sample(mid, k, dataset=dataset, adapter=adapter)
         except TrajectoryTooShortError as exc:
             reasons["trajectory_too_short"] += 1
             rejected.append({"mid": mid, "traj": k, "reason": "trajectory_too_short",

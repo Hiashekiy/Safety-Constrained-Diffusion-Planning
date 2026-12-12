@@ -10,8 +10,8 @@ The chain is the one the model was trained and evaluated with:
 4. the Gauge-constrained side branch finishes the remaining reverse steps inside
    that sequence, so every decoded point lands in its own region.
 
-The Gauge reference centre of every region is its area centroid by default
-(`centre_rule="centroid"`); the V1 two-stage Chebyshev rule stays available.
+The Gauge reference centre of every region is the area centroid of its polygon;
+the optional two-stage rule was removed from the implementation.
 """
 
 from __future__ import annotations
@@ -50,7 +50,6 @@ MODEL_PRESETS: Dict[str, Dict[str, Any]] = {
                     "constrained_timesteps": (79, 55, 32, 16, 8, 4, 2, 0)},
 }
 DEFAULT_MODEL = "standard"
-CENTRE_RULES = ("centroid", "chebyshev_guide")
 TRAJECTORY_LENGTH = 160
 
 
@@ -147,7 +146,7 @@ class GaugePlanner:
     """Load the checkpoints once, then plan any number of maps."""
 
     def __init__(self, device: str = "auto", model: str = DEFAULT_MODEL,
-                 centre_rule: str = "centroid", inflation_cells: int = 3,
+                 inflation_cells: int = 3,
                  clearance_beta: float = 0.0, alpha: float = 0.0,
                  clearance_threshold: float = 3.0,
                  stations: int = 80, crop_m: float = 2.0, patch_size: int = 128,
@@ -158,10 +157,7 @@ class GaugePlanner:
                  torch_threads: int = 2) -> None:
         if model not in MODEL_PRESETS:
             raise ValueError(f"unknown model {model!r}; expected one of {sorted(MODEL_PRESETS)}")
-        if centre_rule not in CENTRE_RULES:
-            raise ValueError(f"unknown centre_rule {centre_rule!r}; expected one of {CENTRE_RULES}")
         self.model = str(model)
-        self.centre_rule = str(centre_rule)
         self.device = self._resolve_device(device)
         self.inflation_cells = int(inflation_cells)
         self.clearance_beta = float(clearance_beta)
@@ -249,8 +245,7 @@ class GaugePlanner:
             smoothed = simplify_path(smooth_path(path_m, iterations=3), tolerance_m=0.05)
             sequence, stations_m, iris = regions_from_guide_detailed(
                 smoothed - 0.5 * MAP_SPAN_M, blocked, self._adapter,
-                stations=self.stations, on_invalid="copy_previous",
-                centre_rule=self.centre_rule)
+                stations=self.stations, on_invalid="copy_previous")
             A, bias, centre, mask = regions_to_unit_box(sequence, map_size_m=MAP_SPAN_M)
             trace.update({"path_m": path_m, "smoothed_m": smoothed, "sequence": sequence,
                           "stations_m": stations_m, "iris": iris, "search": info,
@@ -314,7 +309,6 @@ class GaugePlanner:
             "timesteps": [int(t) for t in self._sampler.timesteps],
             "guidance_steps": MODEL_PRESETS[self.model]["guided_calls"],
             "constrained_steps": int(self._sampler.constrained_steps),
-            "centre_rule": self.centre_rule,
             "metres_per_pixel": round(float(occupancy.resolution_m), 6),
             "scale": round(float(scale), 6),
             "inflation_cells": self.inflation_cells,

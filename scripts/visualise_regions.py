@@ -8,8 +8,9 @@ draws one sample as three panels:
       safe tube around the path), the full dataset trajectory, the 160-point
       window and the 80 stations;
   (b) a zoom on consecutive regions A_i .. A_{i+count-1}: each one filled and
-      outlined, its two-stage Chebyshev centre and the circle of radius r*.  Adjacent
-      stations often sit in one open pocket, so their centres can nearly coincide;
+      outlined, its Gauge centre (the polygon area centroid) and the circle of
+      radius min_j (b_j - a_j . c).  Adjacent stations often sit in one open
+      pocket, so their centres can nearly coincide;
       each centre therefore carries its own label;
   (c) one region at large scale: its halfspace boundaries, the inscribed circle,
       the centre, the station that seeded it and the overlap region O_i it shares
@@ -277,14 +278,13 @@ def plot_sample(path: Path, sample, full_traj_m: np.ndarray, span, count: int, d
                     stats["offset_min_m"], stats["offset_max_m"]), fontsize=10)
     ax.legend(loc="lower right", fontsize=7, framealpha=0.92)
 
-    fig.suptitle("maze_%s traj_%d  map_used %d (%s)  window %d..%d  GT gauge max %.3f  centre rule %s"
+    fig.suptitle("maze_%s traj_%d  map_used %d (%s)  window %d..%d  GT gauge max %.3f"
                  % ("?" if sample.diagnostics.get("map_in_name") is None else sample.diagnostics["map_in_name"],
                     sample.diagnostics.get("traj_index", -1),
                     sample.diagnostics.get("map_used", -1), sample.diagnostics.get("pairing_status", "?"),
                     sample.diagnostics.get("window_start", 0),
                     sample.diagnostics.get("window_start", 0) + 160,
-                    sample.diagnostics.get("gt_gauge_max", float("nan")),
-                    sample.diagnostics.get("centre_rule", "?")), fontsize=11)
+                    sample.diagnostics.get("gt_gauge_max", float("nan"))), fontsize=11)
     fig.subplots_adjust(left=0.045, right=0.99, top=0.89, bottom=0.145, wspace=0.19)
     path.parent.mkdir(parents=True, exist_ok=True)
     staging = path.with_name(path.name + ".tmp.png")
@@ -297,8 +297,8 @@ def plot_sample(path: Path, sample, full_traj_m: np.ndarray, span, count: int, d
         "regions": [region_stats(sample, i) for i in region_indices],
         "detail": stats,
         "sample": {k: sample.diagnostics[k] for k in
-                   ("map_used", "pairing_status", "centre_rule", "chebyshev_radius_median",
-                    "stage2_moved", "original_area_median", "overlap_area_median",
+                   ("map_used", "pairing_status", "radius_kind",
+                    "original_area_median", "overlap_area_median",
                     "overlap_area_min", "min_offset", "gt_gauge_max", "gt_invalid_regions",
                     "window_arc_length_m")},
         "sample_valid": bool(sample.sample_valid),

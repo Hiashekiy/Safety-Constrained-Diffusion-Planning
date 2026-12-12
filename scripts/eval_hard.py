@@ -54,15 +54,12 @@ def main() -> int:
     parser.add_argument("--guidance-steps", type=int, default=2)
     parser.add_argument("--constrained-steps", type=int, default=4)
     parser.add_argument("--tag", type=str, default="")
-    parser.add_argument("--centre-rule", default=None, choices=("centroid", "chebyshev_guide"),
-                        help="Gauge centre rule of the rebuilt regions; default is the library default")
     parser.add_argument("--device", type=str, default="cuda")
     parser.add_argument("--out", type=Path, default=ROOT / "outputs" / "eval_hard")
     args = parser.parse_args()
 
     dataset = MazeDataset()
     adapter = make_iris_adapter(crop_m=2.0, patch_size=128, device=args.device)
-    centre_rule = args.centre_rule
     policy = GaugeDiPPERPolicy.from_checkpoint(BASE, device=args.device)
     policy.eval()
     if args.full_state is not None:
@@ -117,8 +114,7 @@ def main() -> int:
 
         def provider(guide_unit, device, blocked=blocked):
             guide_m = np.asarray(guide_unit[0], dtype=np.float64) * 5.0
-            seq, _ = regions_from_guide(guide_m, blocked, adapter, on_invalid="copy_previous",
-                                        centre_rule=centre_rule)
+            seq, _ = regions_from_guide(guide_m, blocked, adapter, on_invalid="copy_previous")
             A, bias, centre, mask = regions_to_unit_box(seq)
             return (A[None], bias[None], centre[None], mask[None])
 

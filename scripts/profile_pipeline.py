@@ -49,7 +49,7 @@ STAGES = [
     ("switch_search", "安全路径搜索（field-guided）", "plan"),
     ("switch_smooth", "路径平滑与抽稀", "plan"),
     ("switch_iris", "IRIS 区域预测（默认 ray_iris，80 站）", "plan"),
-    ("switch_chebyshev", "区域序列与中心计算（160 区，按 centre_rule）", "plan"),
+    ("switch_regions", "区域序列与中心计算（160 区）", "plan"),
     ("encode_obs", "地图/起终点条件编码", "plan"),
     ("constrained_network", "约束阶段网络前向（每次一步）", "plan"),
     ("forward_map", "Gauge 正映射解码（每步 x_t 与 x0_hat）", "plan"),
@@ -126,7 +126,7 @@ def main() -> int:
     wrap(ps, "smooth_path", "switch_smooth")
     wrap(ps, "simplify_path", "switch_smooth")
     wrap(ps, "regions_from_guide_detailed", "switch_all")
-    wrap(sampling_regions, "build_region_sequence", "switch_chebyshev")
+    wrap(sampling_regions, "build_region_sequence", "switch_regions")
     wrap(neural_iris_adapter.NeuralIRISAdapter, "infer", "switch_iris")
     wrap(ray_iris_adapter.RayIRISAdapter, "infer", "switch_iris")
 
@@ -171,7 +171,7 @@ def main() -> int:
         runs.append({"total": time.perf_counter() - began,
                      "buckets": dict(buckets), "calls": dict(calls)})
 
-    # switch_all wraps the whole region build and contains iris + chebyshev;
+    # switch_all wraps the whole region build and contains iris + regions;
     # drop it so the stage rows do not double count.
     for run in runs:
         run["buckets"].pop("switch_all", None)

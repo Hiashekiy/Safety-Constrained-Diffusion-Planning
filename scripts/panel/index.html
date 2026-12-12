@@ -66,13 +66,6 @@
         </select>
       </div>
       <div class="row">
-        <label for="sel-centre">区域中心</label>
-        <select id="sel-centre">
-          <option value="centroid" selected>面积质心（训练和评测口径）</option>
-          <option value="chebyshev_guide">Chebyshev（对照）</option>
-        </select>
-      </div>
-      <div class="row">
         <label for="sel-clearance">引导搜索净空</label>
         <select id="sel-clearance">
           <option value="0" selected>关闭（贴膨胀边界）</option>
@@ -130,7 +123,7 @@
       <label class="check"><input id="chk-regions" type="checkbox" checked>显示凸区域</label>
       <label class="check"><input id="chk-ellipses" type="checkbox" checked>显示椭圆</label>
       <label class="check"><input id="chk-sample" type="checkbox" checked>显示噪声样本（空心环，全程）</label>
-      <label class="check"><input id="chk-centres" type="checkbox">显示区域中心（对比中心规则）</label>
+      <label class="check"><input id="chk-centres" type="checkbox">显示区域中心</label>
       <div class="row">
         <label for="sel-every">每 N 个</label>
         <select id="sel-every">

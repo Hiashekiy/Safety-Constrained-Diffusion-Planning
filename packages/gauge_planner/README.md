@@ -2,7 +2,7 @@
 
 2D 占据地图 + 起点 + 终点 → 轨迹 + 凸多边形走廊。
 
-规划链由三部分组成，全部随包发布：DiPPeR 基础网络做前 20 步粗引导，field-guided search 把引导修成 0.3 m 净空的安全路径，Neural-IRIS 沿路径给出 80 个凸区域，Gauge 约束扩散在区域序列内完成剩余 80 步去噪。Gauge 参考中心默认为多边形面积质心（`centre_rule="centroid"`），两阶段 Chebyshev 仍可选。
+规划链由三部分组成，全部随包发布：DiPPeR 基础网络做前 20 步粗引导，field-guided search 把引导修成 0.3 m 净空的安全路径，Neural-IRIS 沿路径给出 80 个凸区域，Gauge 约束扩散在区域序列内完成剩余 80 步去噪。Gauge 参考中心取每个区域多边形的面积质心。
 
 ## 安装
 
@@ -82,6 +82,6 @@ result.save("outputs/plan_maze200")
 | 模型 | 调用数 | 检查点 | 状态 |
 |---|---|---|---|
 | `standard`（默认） | 20 + 80 | `gauge_side_branch.pt` | 与训练口径一致，配合面积质心重训过全量 13063 条 |
-| `accelerated` | 2 + 8 | `full_state.pt` | 两步引导加八步约束蒸馏，仍在旧 Chebyshev 区域口径下蒸馏 |
+| `accelerated` | 2 + 8 | `full_state.pt` | 两步引导加八步约束蒸馏，学生权重按已移除的两阶段中心规则口径蒸馏 |
 
-`accelerated` 用手上现有权重能跑，但它的学生权重是在 Chebyshev 区域口径下蒸馏的；要在面积质心口径下用它，需要用 `scripts/distill_constrained_consistency.py` 再蒸馏一次。
+`accelerated` 用手上现有权重能跑，但它的学生权重按已移除的两阶段中心规则口径蒸馏；要在面积质心口径下用它，需要用 `scripts/distill_constrained_consistency.py` 再蒸馏一次。

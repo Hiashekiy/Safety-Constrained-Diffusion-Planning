@@ -629,7 +629,6 @@ async function generate() {
         goal_unit: unitFromMetres(state.goal_m),
         seed: null,
         model: el.selModel.value,
-        centre_rule: el.selCentre.value,
         alpha: parseFloat(el.selAlpha.value),
         clearance_beta: parseFloat(el.selClearance.value),
         search_inflation: el.chkSearchInflation.checked,
@@ -684,7 +683,6 @@ function fillInfo(payload) {
   if (!payload) return;
   var rows = [
     ["采样耗时", formatNumber(payload.elapsed_s, 2) + " s"],
-    ["区域中心", payload.centre_rule === "centroid" ? "面积质心" : "Chebyshev"],
     ["总前向步数", payload.frames ? String(payload.frames.length) + " 次" : "-"],
     ["引导 / 约束步数",
       (payload.guidance_steps === null || payload.guidance_steps === undefined ? "-" : String(payload.guidance_steps)) +
@@ -1087,7 +1085,6 @@ function initPanel() {
   el.mapSource = document.getElementById("map-source");
   el.loadTraj = document.getElementById("load-traj");
   el.generate = document.getElementById("generate");
-  el.selCentre = document.getElementById("sel-centre");
   el.selClearance = document.getElementById("sel-clearance");
   el.selAlpha = document.getElementById("sel-alpha");
   el.chkSearchInflation = document.getElementById("chk-search-inflation");
@@ -1169,10 +1166,6 @@ function initPanel() {
   });
   el.chkSearchInflation.addEventListener("change", function () {
     setNote("引导搜索地图膨胀已" + (el.chkSearchInflation.checked ? "开启" : "关闭") + "，重新生成后生效");
-  });
-  el.selCentre.addEventListener("change", function () {
-    setNote("区域中心规则已改为" + (el.selCentre.value === "centroid" ? "面积质心" : "Chebyshev") +
-            "，重新生成后生效");
   });
   el.selClearance.addEventListener("change", function () {
     setNote("引导搜索净空权重已改为 " + el.selClearance.value + "，重新生成后生效");

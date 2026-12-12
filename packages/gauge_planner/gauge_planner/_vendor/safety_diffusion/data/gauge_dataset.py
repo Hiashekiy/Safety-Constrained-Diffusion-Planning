@@ -17,8 +17,6 @@ was used. Inference instead builds its regions from the predicted guide at t=90.
 
 The Gauge centre of every region is the area centroid of its polygon, so the
 reference point is decided by the geometry alone and the guide never enters it.
-`centre_rule="chebyshev_guide"` selects the V1 alternative, where the guide enters
-only as the stage-2 tie-break point `q` (largest inscribed circle first).
 """
 
 from __future__ import annotations
@@ -102,8 +100,7 @@ def build_gauge_sample(mid: int, traj_index: int, dataset=None, adapter=None,
                        guide_trajectory: Optional[np.ndarray] = None,
                        stations: int = ORIGINAL_REGION_COUNT, crop_m: float = CROP_M,
                        patch_size: int = PATCH_SIZE, device: str = "cpu",
-                       window_start: int = 0,
-                       centre_rule: Optional[str] = None) -> GaugePolygonSample:
+                       window_start: int = 0) -> GaugePolygonSample:
     """Build one sample; `guide_trajectory` is in metres and defaults to the GT window.
 
     Both the GT and an explicitly passed guide are cut to the same window, so the
@@ -129,8 +126,7 @@ def build_gauge_sample(mid: int, traj_index: int, dataset=None, adapter=None,
     stations_m = fixed_count_stations(guide_m, int(stations))
     regions = adapter.infer(blocked, stations_m, resolution_m=RESOLUTION_M, batch_size=int(stations))
     seq: RegionSequence = build_region_sequence(regions, length=REGION_LENGTH,
-                                              stations_m=stations_m,
-                                              centre_rule=centre_rule)
+                                              stations_m=stations_m)
 
     gt_m = window_m + 0.5 * MAP_SIZE_M
     A, bias, centre = to_unit_box(seq.A, seq.bias, seq.centre, map_size_m=MAP_SIZE_M)

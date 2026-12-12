@@ -12,14 +12,13 @@
 from .corridor import Corridor, CorridorRegion
 from .mapio import BLOCKED_COST, OccupancyMap, load_occupancy
 from .paths import WeightsNotFound, doctor, weight_search_dirs
-from .planner import (CENTRE_RULES, DEFAULT_MODEL, MODEL_PRESETS, GaugePlanner, PlanError,
-                      PlanResult, wall_hits)
+from .planner import (DEFAULT_MODEL, MODEL_PRESETS, GaugePlanner, PlanError, PlanResult,
+                      wall_hits)
 
 __version__ = "0.1.0"
 
 __all__ = [
     "BLOCKED_COST",
-    "CENTRE_RULES",
     "Corridor",
     "CorridorRegion",
     "DEFAULT_MODEL",

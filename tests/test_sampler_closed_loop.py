@@ -7,7 +7,7 @@ import pytest
 import torch
 
 from safety_diffusion.gauge import inverse_map
-from safety_diffusion.gauge.schedule import CONSTRAINED_LAMBDA, GUIDANCE_STEPS
+from safety_diffusion.gauge.schedule import CONSTRAINED_LAMBDA, GUIDANCE_STEPS, LATENT_NOISE_SCALE
 from safety_diffusion.training import GaugeSampler, InverseMapFailure
 from safety_diffusion.training.inference import CLIP_SAMPLE_RANGE
 
@@ -302,7 +302,8 @@ def test_constrained_steps_map_forward_then_step_the_posterior(fake_policy, monk
         entry = stepped[STEPS - 1 - t]
         network_map = mapped[offset]
         assert network_map["lambda"] == CONSTRAINED_LAMBDA
-        assert np.allclose(entry["z"], network_map["z"])
+        # the map is fed the physical latent, centre + s * region-relative u
+        assert np.allclose(regions[2] + LATENT_NOISE_SCALE * entry["z"], network_map["z"])
         assert np.allclose(by_t[t]["sample"], network_map["x"])
 
 
@@ -313,10 +314,11 @@ def test_the_first_constrained_latent_comes_from_the_guidance_phase(fake_policy,
     _, mapped, stepped, _ = _run_with_spies(sampler, image, start_t, goal_t, regions, monkeypatch)
 
     z_start, z_goal, _, _ = sampler._endpoint_latents(start, goal, regions)
-    # the latent carried out of the guidance phase, after the per-step clip
-    carried = np.clip(stepped[STEPS - 1 - SWITCH_T]["z_next"],
-                      -sampler.clip_latent, sampler.clip_latent)
-    assert np.allclose(mapped[0]["z"][:, 1:-1], carried[:, 1:-1])
+    # the switch step re-noises the guidance clean estimate, so the latent handed to
+    # the first constrained step is the one that step starts from
+    carried = stepped[STEPS - SWITCH_T]["z"]
+    assert np.allclose(mapped[0]["z"][:, 1:-1],
+                       regions[2][:, 1:-1] + LATENT_NOISE_SCALE * carried[:, 1:-1])
     assert np.allclose(mapped[0]["z"][:, 0], z_start)
     assert np.allclose(mapped[0]["z"][:, -1], z_goal)
 
@@ -333,7 +335,11 @@ def test_the_final_decode_happens_once_after_the_loop(fake_policy, monkeypatch):
     expected[:, -1, :] = z_goal
     final = mapped[-1]
     assert final["lambda"] == CONSTRAINED_LAMBDA
-    assert np.allclose(final["z"], expected)
+    # the interior is region-relative and rescaled; the endpoints keep their physical latent
+    assert np.allclose(final["z"][:, 1:-1],
+                       regions[2][:, 1:-1] + LATENT_NOISE_SCALE * expected[:, 1:-1])
+    assert np.allclose(final["z"][:, 0], z_start)
+    assert np.allclose(final["z"][:, -1], z_goal)
     assert np.allclose(final["x"], result["trajectory"])
 
 

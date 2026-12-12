@@ -75,7 +75,7 @@ $$
 
 沿着一条引导折线按弧长等分取 80 个 station，每个 station 用 Neural-IRIS 预测一个凸区域 $A_i$（最大内接圆 + 边界半空间），相邻两个区域求交得到 $O_i$，最终序列是 80 个原始区域加 79 个交叠区域，末尾复制最后一个，共 160 个槽位，与轨迹点一一对应。
 
-中心取多边形的**面积质心**（`centre_rule="centroid"`，默认）：$c_i$ 就是该区域多边形的质心，与引导点无关，参考点只由几何决定。在 13063 条全量缓存样本上实测：质心与两阶段 Chebyshev 中心的距离中位 $0.383\ \mathrm{m}$、95 分位 $0.499\ \mathrm{m}$；质心到区域边界的最小距离中位 $0.500\ \mathrm{m}$、最小 $0.226\ \mathrm{m}$；13063 条样本的 GT 仍逐点落在各自区域内。V1 的两阶段 Chebyshev 口径保留为 `centre_rule="chebyshev_guide"`（第一阶段取最大内接圆圆心，第二阶段在半径不变的前提下向引导点靠拢），原始区域中位面积 1.99 m²、内切半径中位 0.526 m。两条规则都不改多边形，安全集不变。
+中心取多边形的**面积质心**：$c_i$ 就是该区域多边形的质心，与引导点无关，参考点只由几何决定。在 13063 条全量缓存样本上实测：质心与已移除的两阶段规则所给中心的距离中位 $0.383\ \mathrm{m}$、95 分位 $0.499\ \mathrm{m}$；质心到区域边界的最小距离中位 $0.500\ \mathrm{m}$、最小 $0.226\ \mathrm{m}$；13063 条样本的 GT 仍逐点落在各自区域内，原始区域中位面积 1.99 m²、内切半径中位 0.526 m。中心规则不改多边形，安全集不变。原两阶段规则（第一阶段取最大内接圆圆心，第二阶段在半径不变的前提下向引导点靠拢）已从实现中移除。
 
 ### 3.2 Gauge 映射与硬约束
 
@@ -146,7 +146,7 @@ side branch 在冻结的 DiPPeR 特征上挂 Polygon-FiLM 调制，参数量 718
 - 复现（质心口径，当前默认）：
 
 ```
-$env:PYTHONPATH="src"; & "E:\CondaEnvData\envs\GGMPC\python.exe" scripts\recentre_cache.py --source outputs\sample_cache_160c --out outputs\sample_cache_160c_centroid
+# 缓存重算脚本（scripts\recentre_cache.py）已随两阶段中心规则移除，质心缓存不再单独重算
 $env:PYTHONPATH="src"; & "E:\CondaEnvData\envs\GGMPC\python.exe" scripts\train_gauge.py --cache-dir outputs\sample_cache_160c_centroid --device cuda --epochs 60 --out outputs\gauge_train_160c_centroid_s0p1
 ```
 
@@ -154,12 +154,12 @@ $env:PYTHONPATH="src"; & "E:\CondaEnvData\envs\GGMPC\python.exe" scripts\train_g
 
 | 权重 | 区域口径 | 成功 / 失败 | ADE | 折痕 | 落区 | 撞墙 |
 | --- | --- | --- | --- | --- | --- | --- |
-| 旧（Chebyshev 重训） | Chebyshev | 67 / 9 | 0.305 m | 0.216 m | 1.00 | 0 |
+| 旧（两阶段规则重训） | 两阶段规则（已移除） | 67 / 9 | 0.305 m | 0.216 m | 1.00 | 0 |
 | 旧 | 面积质心 | 67 / 9 | 0.307 m | 0.205 m | 1.00 | 0 |
 | 新（质心重训） | 面积质心 | 76 / 0 | 0.443 m | 0.188 m | 1.00 | 0 |
-| 新 | Chebyshev | 76 / 0 | 0.459 m | 0.229 m | 1.00 | 0 |
+| 新 | 两阶段规则（已移除） | 76 / 0 | 0.459 m | 0.229 m | 1.00 | 0 |
 
-按 67 个共同样本配对比较才有可比性：旧权重质心口径 ADE $0.307$、折痕 $0.205$，新权重质心口径 ADE $0.295$、折痕 $0.186$，也就是 ADE 降 4%、折痕降 9%，同时把旧权重的 9 次失败全部变成有效解（这 9 次都是难样本，把全体 76 次的 ADE 拉到 $0.443$）。新权重配质心区域优于配 Chebyshev 区域（$0.443$ 对 $0.459$，折痕 $0.188$ 对 $0.229$），说明训练与推理口径一致确实有收益。
+按 67 个共同样本配对比较才有可比性：旧权重质心口径 ADE $0.307$、折痕 $0.205$，新权重质心口径 ADE $0.295$、折痕 $0.186$，也就是 ADE 降 4%、折痕降 9%，同时把旧权重的 9 次失败全部变成有效解（这 9 次都是难样本，把全体 76 次的 ADE 拉到 $0.443$）。新权重配质心区域优于配已移除的两阶段规则区域（$0.443$ 对 $0.459$，折痕 $0.188$ 对 $0.229$），说明训练与推理口径一致确实有收益。
 
 ## 5 实测证据
 
@@ -270,8 +270,8 @@ $env:PYTHONPATH="src"; & "E:\CondaEnvData\envs\GGMPC\python.exe" scripts\visuali
 | 安全引导 | `src/safety_diffusion/sampling/safe_guide.py`、`scripts/demo_safe_guide_pipeline.py` |
 | 缓存 | `src/safety_diffusion/data/sample_cache.py`、`scripts/build_training_set.py` |
 | 审计 | `scripts/audit_*.py`、`outputs/collision_audit/README.md` |
-| 训练产物 | `outputs/gauge_train_160c_s0p1/`（Chebyshev 口径）、`outputs/gauge_train_160c_centroid_s0p1/`（面积质心口径） |
-| 缓存重算中心 | `scripts/recentre_cache.py`（从已存半空间重算质心，13,063 条约 4.5 分钟） |
+| 训练产物 | `outputs/gauge_train_160c_s0p1/`（两阶段规则口径，规则已移除）、`outputs/gauge_train_160c_centroid_s0p1/`（面积质心口径） |
+| 缓存重算中心 | 已移除：`scripts/recentre_cache.py` 随两阶段中心规则一并删除，质心缓存不再单独重算 |
 | 可安装规划包 | `packages/gauge_planner/`，产物 `gauge_planner-0.1.0-py3-none-any.whl` |
 | 可视化 | `scripts/visualise_regions.py`、`scripts/visualise_sampling.py`、`scripts/visualise_trained_model.py`、`scripts/diagnose_gauge_snr.py` |
 

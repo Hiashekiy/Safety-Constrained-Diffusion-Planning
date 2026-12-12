@@ -4,8 +4,8 @@ The official DiPPeR training set slices `action_horizon=160` windows out of
 trajectories whose step is about 0.05 m, so the window keeps the dataset's own
 points. Resampling a whole trajectory to a fixed count would change that step.
 
-The region sequence built from that window carries the two-stage Chebyshev
-centres: original regions and overlaps alike.
+The region sequence built from that window puts every Gauge centre at the area
+centroid of its polygon, original regions and overlaps alike.
 """
 
 from __future__ import annotations
@@ -16,7 +16,7 @@ import numpy as np
 import pytest
 
 from safety_diffusion.data.gauge_dataset import TrajectoryTooShortError, trajectory_window
-from safety_diffusion.geometry.chebyshev import chebyshev_centre
+from safety_diffusion.geometry.halfspaces import centroid
 from safety_diffusion.geometry.regions import (ORIGINAL_REGION_COUNT, REGION_LENGTH,
                                                build_region_sequence)
 
@@ -124,42 +124,35 @@ def _chain(count: int = ORIGINAL_REGION_COUNT, spacing: float = 1.0,
     return regions, stations
 
 
-def _guide_point(stations: np.ndarray, index: int) -> np.ndarray:
-    """q of region `index`: its own station for an original, the midpoint for an overlap."""
-    if index % 2 == 0:
-        return stations[index // 2]
-    return 0.5 * (stations[index // 2] + stations[index // 2 + 1])
-
-
-def test_centres_are_two_stage_chebyshev_centres():
+def test_centres_are_the_area_centroid_of_every_polygon():
     regions, stations = _chain(spacing=0.5)
-    seq = build_region_sequence(regions, stations_m=stations, centre_rule="chebyshev_guide")
+    seq = build_region_sequence(regions, stations_m=stations)
 
-    assert seq.diagnostics["centre_rule"] == "chebyshev_guide"
-    assert seq.diagnostics["chebyshev_radius_min"] > 0.0
+    assert seq.diagnostics["radius_kind"] == "centroid_margin"
+    assert seq.diagnostics["min_offset"] > 0.0
     for index, region in enumerate(seq.regions[:-1]):
-        expected, radius, _ = chebyshev_centre(region.A, region.bias, _guide_point(stations, index))
-        assert np.allclose(region.centre, expected)
-        assert region.radius == pytest.approx(radius)
-        assert np.allclose(seq.centre[index], expected)
-        assert seq.radius[index] == pytest.approx(radius)
+        expected = centroid(region.vertices)
+        offsets = region.bias - region.A @ region.centre
+        assert np.allclose(region.centre, expected, atol=1e-9)
+        assert offsets.min() > 0.0
+        assert region.radius == pytest.approx(float(offsets.min()))
+        assert np.allclose(seq.centre[index], expected, atol=1e-9)
+        assert seq.radius[index] == pytest.approx(float(offsets.min()))
     # the terminal copy repeats the last original, centre and radius included
     assert np.allclose(seq.centre[-1], seq.centre[-2])
     assert seq.radius[-1] == pytest.approx(seq.radius[-2])
     # the polygon itself is untouched: only the reference point moved
     assert np.allclose(seq.bias[0], np.array([2.0, 0.0, 1.0, 0.0]))
-    assert seq.min_offset > 0.0
 
 
 def test_the_default_centre_with_stations_is_the_area_centroid():
-    """A station set alone must no longer select the Chebyshev rule."""
-    from safety_diffusion.geometry.halfspaces import centroid
-
+    """A station set alone does not move the centre off the area centroid."""
     regions, stations = _chain(spacing=0.5)
     seq = build_region_sequence(regions, stations_m=stations)
 
-    assert seq.diagnostics["centre_rule"] == "centroid"
     assert seq.diagnostics["radius_kind"] == "centroid_margin"
+    assert seq.diagnostics["min_offset"] == pytest.approx(
+        float(min((r.bias - r.A @ r.centre).min() for r in seq.regions)))
     for index, region in enumerate(seq.regions):
         assert np.allclose(region.centre, centroid(region.vertices), atol=1e-9)
         offsets = region.bias - region.A @ region.centre
@@ -167,50 +160,37 @@ def test_the_default_centre_with_stations_is_the_area_centroid():
         assert seq.radius[index] == pytest.approx(float(offsets.min()))
 
 
-def test_every_offset_is_at_least_the_optimal_radius():
+def test_every_radius_is_the_min_offset_of_its_region():
     regions, stations = _chain(spacing=0.5)
-    seq = build_region_sequence(regions, stations_m=stations, centre_rule="chebyshev_guide")
+    seq = build_region_sequence(regions, stations_m=stations)
     for index, region in enumerate(seq.regions):
         offsets = region.bias - region.A @ region.centre
-        assert offsets.min() >= region.radius - TOL
-        assert region.radius > 0.0
+        assert offsets.min() > 0.0
+        assert region.radius == pytest.approx(float(offsets.min()))
+        assert seq.radius[index] == pytest.approx(float(offsets.min()))
 
 
 def test_adapter_centres_are_kept_without_stations():
     regions, _ = _chain()
     seq = build_region_sequence(regions)
-    assert seq.diagnostics["centre_rule"] == "adapter"
     assert np.allclose(seq.centre[0], np.array([1.0, 0.5]))
     assert np.all(seq.radius == 0.0)
-    assert seq.diagnostics["chebyshev_radius_min"] is None
+    assert seq.diagnostics["radius_kind"] == "none"
+    edges = seq.mask[0]
+    assert (seq.bias[0][edges] - seq.A[0][edges] @ seq.centre[0]).min() > 0.0
 
 
-def test_guide_point_outside_the_overlap_is_projected_not_refused():
-    """Stations near the left edge: their midpoint misses the [i+1, i+2] overlap strip."""
-    regions, stations = _chain(spacing=1.0, station_offset=0.1)
-    seq = build_region_sequence(regions, stations_m=stations, centre_rule="chebyshev_guide")
-
-    assert seq.diagnostics["centre_rule"] == "chebyshev_guide"
-    assert seq.diagnostics["stage2_moved"] >= 0
-    assert seq.min_offset > 0.0
-    for index in range(1, 2 * ORIGINAL_REGION_COUNT - 1, 2):
-        region = seq.regions[index]
-        # the guide point is outside, the centre still has the full margin inside
-        assert np.any(region.A @ _guide_point(stations, index) > region.bias)
-        assert np.all(region.A @ region.centre <= region.bias + TOL)
-        assert (region.bias - region.A @ region.centre).min() >= region.radius - TOL
-
-
-def test_station_outside_its_polygon_no_longer_refuses_the_region():
+def test_a_station_outside_its_polygon_still_yields_a_usable_region():
     regions, stations = _chain()
     stations = stations.copy()
     stations[7] = np.array([50.0, 50.0])
-    seq = build_region_sequence(regions, stations_m=stations, centre_rule="chebyshev_guide")
+    seq = build_region_sequence(regions, stations_m=stations)
 
     region = seq.regions[14]
-    assert np.allclose(region.centre, chebyshev_centre(region.A, region.bias, stations[7])[0])
+    assert np.allclose(region.centre, centroid(region.vertices), atol=1e-9)
     assert np.all(region.A @ region.centre <= region.bias + TOL)
-    assert (region.bias - region.A @ region.centre).min() >= region.radius - TOL
+    assert (region.bias - region.A @ region.centre).min() > 0.0
+    assert region.radius == pytest.approx(float((region.bias - region.A @ region.centre).min()))
 
 
 def test_region_sequence_refuses_a_wrong_region_count():

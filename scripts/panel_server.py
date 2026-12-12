@@ -30,11 +30,10 @@ GET /api/traj?mid=233&k=14
 POST /api/sample  body {"mid": int OR "random_map_seed": int,
                         "start_unit": [x, y], "goal_unit": [x, y],
                         "seed": int|null, "model": "centroid_distilled"|"centroid_ddpm",
-                        "centre_rule": "centroid"|"chebyshev_guide",
                         "search_inflation": bool,   # 默认为 true
                         "alpha": float|null,        # 目标距离权重，缺省用服务端默认
                         "clearance_beta": float|null}  # 净空权重，缺省用服务端默认
-    200 {"map": int, "seed": int, "centre_rule": str,
+    200 {"map": int, "seed": int,
          "guidance_steps": int, "constrained_steps": int, "constrained_timesteps": [int],
          "elapsed_s": float,
          "start_m": [x, y], "goal_m": [x, y],
@@ -116,19 +115,15 @@ CHECKPOINT = ROOT / "third_party/dipper/models/model_logg_epoch_5_batch_71999.pt
 """Base DiPPeR weights; every preset starts from here."""
 CENTROID_CHECKPOINT = ROOT / "outputs/gauge_train_160c_centroid_s0p1/gauge_side_branch.pt"
 """Centroid side branch: the full 20 + 80 model."""
-CENTROID_DISTILLED_CHECKPOINT = ROOT / "outputs/distill_centroid_no_noise/run100/full_state.pt"
-"""Centroid distillation, first run: the 2 + 8 accelerated model."""
-CENTROID_DISTILLED_1400_CHECKPOINT = (ROOT
-                                      / "outputs/distill_centroid_guide2_constraint8/constrained/full_state.pt")
-"""Centroid distillation, 1400-step run: the later 2 + 8 accelerated model."""
+CENTROID_DISTILLED_CHECKPOINT = (ROOT
+                                  / "outputs/distill_centroid_guide2_constraint8/constrained/full_state.pt")
+"""Centroid distillation, 1400-step run: the 2 + 8 accelerated model."""
 DEFAULT_MODEL = "centroid_distilled"
 MODEL_PRESETS = {
     "centroid_ddpm": ("质心完整版 20+80", GUIDANCE_STEPS,
                       tuple(range(NUM_TIMESTEPS - GUIDANCE_STEPS - 1, -1, -1))),
     "centroid_distilled": ("质心加速版 2+8", 2, (79, 55, 32, 16, 8, 4, 2, 0)),
-    "centroid_distilled_1400": ("质心加速版 2+8 · 1400 步", 2, (79, 55, 32, 16, 8, 4, 2, 0)),
 }
-DEFAULT_CENTRE_RULE = "centroid"
 DEFAULT_CLEARANCE_BETA = 0.0
 DEFAULT_SEARCH_ALPHA = 0.0
 """Goal-distance weight of the guidance search; 0 keeps only the guidance field."""
@@ -298,10 +293,8 @@ class PanelCore:
         if model not in self.samplers:
             config = model_config(model)
             policy = GaugeDiPPERPolicy.from_checkpoint(CHECKPOINT, device=self.device)
-            if model in ("centroid_distilled", "centroid_distilled_1400"):
-                checkpoint = {"centroid_distilled": CENTROID_DISTILLED_CHECKPOINT,
-                              "centroid_distilled_1400": CENTROID_DISTILLED_1400_CHECKPOINT}[model]
-                state = torch.load(checkpoint, map_location="cpu", weights_only=True)
+            if model == "centroid_distilled":
+                state = torch.load(CENTROID_DISTILLED_CHECKPOINT, map_location="cpu", weights_only=True)
                 policy.load_state_dict(state, strict=True)
             else:
                 policy.load_side_branch(CENTROID_CHECKPOINT)
@@ -351,7 +344,6 @@ class PanelCore:
 
     # -- the sample ----------------------------------------------------------
     def sample(self, mid: Optional[int], start_unit, goal_unit, seed: Optional[int],
-               centre_rule: str = DEFAULT_CENTRE_RULE,
                model: str = DEFAULT_MODEL, *,
                random_map_seed: Optional[int] = None,
                search_inflation: bool = True,
@@ -360,9 +352,6 @@ class PanelCore:
                clearance_beta: Optional[float] = None) -> Dict[str, Any]:
         if not self.ready:
             raise RuntimeError("the model is still loading")
-        if centre_rule not in ("chebyshev_guide", "centroid"):
-            raise ValueError("centre_rule must be 'chebyshev_guide' or 'centroid', got %r"
-                             % (centre_rule,))
         alpha = self.alpha if alpha is None else float(alpha)
         clearance_beta = (self.clearance_beta if clearance_beta is None
                           else float(clearance_beta))
@@ -405,7 +394,7 @@ class PanelCore:
             smoothed = simplify_path(smooth_path(path_m, iterations=3), tolerance_m=0.05)
             seq, stations_m, iris = regions_from_guide_detailed(
                 smoothed - 0.5 * MAP_SIZE_M, blocked, self.adapter,
-                stations=self.stations, on_invalid="copy_previous", centre_rule=centre_rule)
+                stations=self.stations, on_invalid="copy_previous")
             A, bias, centre, mask = regions_to_unit_box(seq)
             trace.update({"guide": guide, "path_m": path_m, "smoothed_m": smoothed,
                           "stations_m": stations_m, "seq": seq, "iris": iris,
@@ -423,14 +412,14 @@ class PanelCore:
         self._remember_plan(result, trace)
         # kept so a track replay can replan from the vehicle to the same goal
         self.last_request = {"mid": mid, "goal_unit": np.asarray(goal_unit, dtype=np.float64),
-                             "seed": seed, "centre_rule": centre_rule, "model": model,
+                             "seed": seed, "model": model,
                              "random_map_seed": random_map_seed,
                              "search_inflation": bool(search_inflation),
                              "accumulated_field": bool(accumulated_field),
                              "alpha": float(alpha), "clearance_beta": float(clearance_beta)}
         warnings.extend(self._region_warnings(trace, start_unit, goal_unit, result))
         return self._payload(mid, seed, start_unit, goal_unit, result, trace, elapsed, warnings,
-                             centre_rule, model, blocked, random_map_seed,
+                             model, blocked, random_map_seed,
                              alpha=alpha, clearance_beta=clearance_beta)
 
     def _remember_plan(self, result, trace) -> None:
@@ -511,7 +500,6 @@ class PanelCore:
                 try:
                     payload = self.sample(request["mid"], metres_to_unit(position),
                                           goal_unit, request["seed"],
-                                          centre_rule=request["centre_rule"],
                                           model=request["model"],
                                           random_map_seed=request["random_map_seed"],
                                           search_inflation=request["search_inflation"],
@@ -692,7 +680,7 @@ class PanelCore:
     # -- payload -------------------------------------------------------------
     def _payload(self, mid: Optional[int], seed: Optional[int], start_unit, goal_unit,
                  result, trace, elapsed: float, warnings: List[str],
-                 centre_rule: str, model: str, blocked: np.ndarray,
+                 model: str, blocked: np.ndarray,
                  random_map_seed: Optional[int], *,
                  alpha: float, clearance_beta: float) -> Dict[str, Any]:
         # kept apart from the loop-local `alpha` below, which is an alphas_cumprod value
@@ -746,7 +734,6 @@ class PanelCore:
 
         return jsonable({
             "map": mid, "random_map_seed": random_map_seed, "seed": seed,
-            "centre_rule": centre_rule,
             "alpha": round(search_alpha, 4),
             "clearance_beta": round(search_clearance, 4),
             **model_config(model),
@@ -890,7 +877,6 @@ class LiveSession:
         """
         request = dict(self.core.last_request or {})
         request.setdefault("seed", None)
-        request.setdefault("centre_rule", DEFAULT_CENTRE_RULE)
         request.setdefault("model", DEFAULT_MODEL)
         request.setdefault("search_inflation", True)
         request.setdefault("accumulated_field", False)
@@ -913,7 +899,6 @@ class LiveSession:
                 payload = self.core.sample(
                     request.get("mid"), metres_to_unit(start), metres_to_unit(goal),
                     request.get("seed"),
-                    centre_rule=request.get("centre_rule", DEFAULT_CENTRE_RULE),
                     model=request.get("model", DEFAULT_MODEL),
                     random_map_seed=request.get("random_map_seed"),
                     search_inflation=request.get("search_inflation", True),
@@ -1246,8 +1231,7 @@ class PanelHandler(BaseHTTPRequestHandler):
             clearance_beta = body.get("clearance_beta")
             payload = self.core.sample(None if mid is None else int(mid), body["start_unit"],
                                        body["goal_unit"],
-                                       None if seed is None else int(seed),
-                                       str(body.get("centre_rule", DEFAULT_CENTRE_RULE)), model,
+                                       None if seed is None else int(seed), model,
                                        random_map_seed=None if random_seed is None else int(random_seed),
                                        search_inflation=search_inflation, accumulated_field=accumulated,
                                        alpha=None if alpha is None else float(alpha),
