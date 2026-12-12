@@ -34,6 +34,8 @@ from typing import Any, Dict, List, Optional, Sequence
 
 import numpy as np
 
+from .batch import (areas_batch, centroids_batch, halfspaces_from_vertices_batch, pad_halfspaces,
+                    pad_points, vertices_from_halfspaces_batch)
 from .chebyshev import chebyshev_centre
 from .halfspaces import (
     AREA_EPS,
@@ -227,6 +229,178 @@ def _is_obstacle_free(region: Region, blocked: np.ndarray, resolution_m: float) 
 
 
 def build_region_sequence(regions: Sequence[Any], length: int = REGION_LENGTH,
+                          on_invalid: str = "raise",
+                          stations_m: Optional[np.ndarray] = None,
+                          blocked: Optional[np.ndarray] = None,
+                          resolution_m: float = 0.1,
+                          centre_rule: Optional[str] = None) -> RegionSequence:
+    """Build the padded sequence; _build_region_sequence_scalar carries the contract.
+
+    The batched path covers the ordinary case (every adapter region usable, centroid
+    rule, no copied regions) in one pass over the stack; anything unusual falls back to
+    the scalar reference implementation so the behaviour stays identical.
+    """
+    args = dict(length=length, on_invalid=on_invalid, stations_m=stations_m, blocked=blocked,
+                resolution_m=resolution_m, centre_rule=centre_rule)
+    batched = _build_region_sequence_batched(regions, **args)
+    if batched is not None:
+        return batched
+    return _build_region_sequence_scalar(regions, **args)
+
+
+def compact_rows(values: np.ndarray, valid: np.ndarray):
+    """Move each row's valid entries to its front; -> (compact, counts)."""
+    counts = valid.sum(axis=1).astype(np.int64)
+    width = int(counts.max()) if counts.size else 0
+    out = np.zeros((values.shape[0], width) + tuple(values.shape[2:]), dtype=values.dtype)
+    if width:
+        rows = np.broadcast_to(np.arange(values.shape[0])[:, None], valid.shape)
+        pos = np.cumsum(valid, axis=1) - 1
+        out[rows[valid], pos[valid]] = values[valid]
+    return out, counts
+
+
+def _build_region_sequence_batched(regions: Sequence[Any], length: int = REGION_LENGTH,
+                                   on_invalid: str = "raise",
+                                   stations_m: Optional[np.ndarray] = None,
+                                   blocked: Optional[np.ndarray] = None,
+                                   resolution_m: float = 0.1,
+                                   centre_rule: Optional[str] = None):
+    """One-pass construction of the padded sequence, or None to use the scalar path."""
+    n = len(regions)
+    if centre_rule is None:
+        centre_rule = "adapter" if stations_m is None else "centroid"
+    if n != ORIGINAL_REGION_COUNT or centre_rule != "centroid":
+        return None
+    for region in regions:
+        vertices = getattr(region, "vertices", None)
+        if vertices is None or np.asarray(vertices).ndim != 2 or len(vertices) < 3:
+            return None
+
+    A_pad, bias_pad, counts = pad_halfspaces([(r.A, r.bias) for r in regions])
+    rows_mask = np.arange(A_pad.shape[1])[None, :] < counts[:, None]
+    norms = np.sqrt((A_pad ** 2).sum(axis=2))
+    if not np.all(norms[rows_mask] > 1e-12):
+        return None                                    # a dropped row changes the counts
+    safe_norms = np.where(rows_mask, norms, 1.0)
+    A = A_pad / safe_norms[..., None]
+    bias = bias_pad / safe_norms
+
+    centre = np.stack([np.asarray(r.centre, dtype=np.float64) for r in regions])
+    vertices, vertex_counts = pad_points([r.vertices for r in regions])
+    offsets = bias - (A @ centre[:, :, None])[..., 0]
+    if not np.all(offsets[rows_mask] > 0.0):
+        return None
+    areas = areas_batch(vertices, vertex_counts)
+    if not np.all(areas > AREA_EPS):
+        return None
+
+    gt_centres, _signed, ok = centroids_batch(vertices, vertex_counts)
+    if not ok.all():
+        return None
+    c_offsets = bias - (A @ gt_centres[:, :, None])[..., 0]
+    if not np.all(c_offsets[rows_mask] > 0.0):
+        return None
+    radius = np.where(rows_mask, c_offsets, np.inf).min(axis=1)
+
+    pair_valid = np.concatenate([np.arange(A.shape[1])[None, :] < counts[:-1, None],
+                                 np.arange(A.shape[1])[None, :] < counts[1:, None]], axis=1)
+    A_pairs, pair_counts = compact_rows(np.concatenate([A[:-1], A[1:]], axis=1), pair_valid)
+    bias_pairs, _ = compact_rows(np.concatenate([bias[:-1], bias[1:]], axis=1), pair_valid)
+    o_vertices, o_counts = vertices_from_halfspaces_batch(A_pairs, bias_pairs, pair_counts)
+    if o_counts.size and not np.all(o_counts >= 3):
+        return None                                    # shapely fallback territory
+    o_areas = areas_batch(o_vertices, o_counts)
+    o_centres, _o_signed, o_ok = centroids_batch(o_vertices, o_counts)
+    if not o_ok.all():
+        return None
+    o_A, o_bias, o_edges, o_ok2 = halfspaces_from_vertices_batch(o_vertices, o_counts)
+    if not o_ok2.all():
+        return None
+    o_mask = np.arange(o_A.shape[1])[None, :] < o_edges[:, None]
+    o_offsets = o_bias - (o_A @ o_centres[:, :, None])[..., 0]
+    if not np.all(o_offsets[o_mask] > 0.0):
+        return None
+    o_radius = np.where(o_mask, o_offsets, np.inf).min(axis=1)
+
+    ordered_count = 2 * n - 1
+    tail = length - ordered_count
+    if tail < 0:
+        return None
+    width = max(A.shape[1], o_A.shape[1])
+    vertex_width = max(vertices.shape[1], o_vertices.shape[1])
+    A_all = np.zeros((length, width, 2))
+    bias_all = np.zeros((length, width))
+    mask_all = np.zeros((length, width), dtype=bool)
+    centre_all = np.zeros((length, 2))
+    vertices_all = np.zeros((length, vertex_width, 2))
+    radius_all = np.zeros(length)
+    edge_counts = np.zeros(length, dtype=np.int64)
+    vertex_counts_all = np.zeros(length, dtype=np.int64)
+
+    A_all[0:ordered_count:2, :A.shape[1]] = A
+    bias_all[0:ordered_count:2, :A.shape[1]] = bias
+    mask_all[0:ordered_count:2, :A.shape[1]] = rows_mask
+    centre_all[0:ordered_count:2] = gt_centres
+    vertices_all[0:ordered_count:2, :vertices.shape[1]] = vertices
+    radius_all[0:ordered_count:2] = radius
+    edge_counts[0:ordered_count:2] = counts
+    vertex_counts_all[0:ordered_count:2] = vertex_counts
+    if n > 1:
+        A_all[1:ordered_count:2, :o_A.shape[1]] = o_A
+        bias_all[1:ordered_count:2, :o_A.shape[1]] = o_bias
+        mask_all[1:ordered_count:2, :o_A.shape[1]] = o_mask
+        centre_all[1:ordered_count:2] = o_centres
+        vertices_all[1:ordered_count:2, :o_vertices.shape[1]] = o_vertices
+        radius_all[1:ordered_count:2] = o_radius
+        edge_counts[1:ordered_count:2] = o_edges
+        vertex_counts_all[1:ordered_count:2] = o_counts
+    if tail:
+        A_all[ordered_count:] = A_all[ordered_count - 1]
+        bias_all[ordered_count:] = bias_all[ordered_count - 1]
+        mask_all[ordered_count:] = mask_all[ordered_count - 1]
+        centre_all[ordered_count:] = centre_all[ordered_count - 1]
+        vertices_all[ordered_count:] = vertices_all[ordered_count - 1]
+        radius_all[ordered_count:] = radius_all[ordered_count - 1]
+        edge_counts[ordered_count:] = edge_counts[ordered_count - 1]
+        vertex_counts_all[ordered_count:] = vertex_counts_all[ordered_count - 1]
+
+    offsets = np.where(mask_all, bias_all - (A_all @ centre_all[:, :, None])[..., 0], 0.0)
+    kinds = [k for i in range(n)
+             for k in (("original", "overlap") if i < n - 1 else ("original",))]
+    kinds = kinds + ["terminal_copy"] * tail
+    region_objects = [
+        Region(A=A_all[i, :edge_counts[i]].copy(), bias=bias_all[i, :edge_counts[i]].copy(),
+               centre=centre_all[i].copy(), vertices=vertices_all[i, :vertex_counts_all[i]].copy(),
+               kind=kinds[i], radius=float(radius_all[i]))
+        for i in range(length)]
+
+    radii = np.concatenate([radius, o_radius]) if n > 1 else radius
+    diagnostics = {
+        "centre_rule": centre_rule,
+        "radius_kind": {"chebyshev_guide": "chebyshev",
+                        "centroid": "centroid_margin"}.get(centre_rule, "none"),
+        "chebyshev_radius_min": float(np.min(radii)) if radii.size else None,
+        "chebyshev_radius_median": float(np.median(radii)) if radii.size else None,
+        "stage2_moved": 0,
+        "guide_distance_median": None,
+        "guide_distance_max": None,
+        "edges_max": int(width),
+        "failed_regions": [],
+        "unverified_regions": [],
+        "copied_regions": 0,
+        "overlap_count": int(n - 1),
+        "original_area_median": float(np.median(areas)),
+        "overlap_area_median": float(np.median(o_areas)) if o_areas.size else float("nan"),
+        "overlap_area_min": float(np.min(o_areas)) if o_areas.size else float("nan"),
+        "min_offset": float(offsets[mask_all].min()),
+    }
+    return RegionSequence(
+        regions=region_objects, A=A_all, bias=bias_all, mask=mask_all, centre=centre_all,
+        offsets=offsets, radius=radius_all, kinds=kinds, diagnostics=diagnostics, valid=True)
+
+
+def _build_region_sequence_scalar(regions: Sequence[Any], length: int = REGION_LENGTH,
                           on_invalid: str = "raise",
                           stations_m: Optional[np.ndarray] = None,
                           blocked: Optional[np.ndarray] = None,

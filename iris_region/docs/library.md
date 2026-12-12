@@ -26,17 +26,14 @@ iris_region/                    项目目录
 │   └── cli.py                  四个子命令
 ├── models/                     free_center.pth  ray_center.pth（冻结权重）
 ├── tools/                      build_dataset / build_ray_features / visualize_dataset
-│                               build_vendored_snapshot（生成第三方快照）
 ├── docs/                       library.md  ray_experiment_report.md  ray_contract.md
 ├── data/                       iris-dataset（数据集与 splits）与 ray-cache（sdf/rays 侧车）
 └── tests/                      test_common / test_free_center / test_ray_center / test_predictor
 ```
 
 `third_party/iris_region` 是工作区实际运行的部署副本：从 `dist/` 里的 wheel 解出的完整
-`iris_region` 包，由主项目的 `ray_iris_adapter.py` 导入。与它并列的 `third_party/ray_iris`
-是冻结的 ray 单算法参照快照，由 `tools/build_vendored_snapshot.py` 从本项目生成，只带
-`common/*`、`ray_center/model.py`、`ray_center/features.py` 与 `region.py`，权重文件名保持
-`ray_ellipse_net_safe.pth`；`--check` 只报告漂移不写盘。
+`iris_region` 包加两份权重，由主项目的 `neural_iris_adapter.py` 与其 `ray_iris_adapter.py`
+子类导入。主项目不再保留并排的参照快照树。
 
 ## 3 两套算法怎么选
 

@@ -14,13 +14,13 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
-sys.path.insert(0, str(ROOT / "third_party"))
+sys.path.insert(0, str(ROOT / "third_party" / "iris_region"))
 
 from safety_diffusion.geometry import batch as gb                     # noqa: E402
 from safety_diffusion.geometry import regions as gr                  # noqa: E402
 from safety_diffusion.geometry.halfspaces import (area, centroid, halfspaces_from_vertices,
                                                   ordered_ring, vertices_of_halfspaces)  # noqa: E402
-from ray_iris.rays import cast_rays, cast_rays_batch                 # noqa: E402
+from iris_region.common.rays import cast_rays, cast_rays_batch       # noqa: E402
 
 
 def _random_polygon(rng, faces=6):

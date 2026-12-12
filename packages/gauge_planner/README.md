@@ -18,7 +18,7 @@ pip install gauge_planner-0.1.0-py3-none-any.whl
 2. 环境变量 `GAUGE_PLANNER_BASE_CHECKPOINT` / `GAUGE_PLANNER_NEURAL_IRIS_CHECKPOINT` / `GAUGE_PLANNER_SIDE_CHECKPOINT` / `GAUGE_PLANNER_FULL_STATE`；
 3. 目录 `GAUGE_PLANNER_WEIGHTS` 与 `GAUGE_PLANNER_HOME`；
 4. 包内 `gauge_planner/weights/`；
-5. 从包目录向上找到仓库里的 `third_party/dipper/models`、`third_party/Neural-IRIS/models`、`outputs/gauge_train_160c_centroid_s0p1`、`outputs/gauge_train_160c_s0p1`、`outputs/constrained_low_noise_schedule_expanded`；
+5. 从包目录向上找到仓库里的 `third_party/dipper/models`、`third_party/iris_region/iris_region/assets/models`、`outputs/gauge_train_160c_centroid_s0p1`、`outputs/gauge_train_160c_s0p1`、`outputs/constrained_low_noise_schedule_expanded`；
 6. `~/.cache/gauge_planner`。
 
 `gauge-planner doctor` 会打印每个检查点找到与否。

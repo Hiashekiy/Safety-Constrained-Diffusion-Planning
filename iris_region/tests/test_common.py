@@ -1,10 +1,11 @@
 """Unit tests for the shared geometry in iris_region.common.
 
 Every test pins one convention that the two algorithms and the frozen checkpoints depend
-on. The reference for this shared geometry is the vendored original under
-third_party/Neural-IRIS: the 2026 cleanup moved that tree out of the package but did not
-delete it, so these tests compare against it directly instead of skipping.
+on. Where the convention was inherited from the original Neural-IRIS implementation, the
+expectation is frozen here as a literal or a digest of the reference output, so the test
+keeps guarding the behaviour without needing that tree on disk.
 """
+import hashlib
 import math
 import os
 import sys
@@ -21,7 +22,6 @@ if TESTS_DIR not in sys.path:
     sys.path.insert(0, TESTS_DIR)
 
 import parity_baseline  # noqa: E402
-import vendored_reference  # noqa: E402
 
 from iris_region.common.ellipse import (ellipse_from_vector, ellipse_points, ellipse_quadratic,
                                         quadratic_form, render_soft_ellipse_mask, sample_scalar,
@@ -90,14 +90,16 @@ def test_crop_padded_patch_pads_with_obstacles():
     assert int(outside.sum()) == 64
 
 
-def test_crop_padded_patch_matches_the_dataset_helper():
-    generate_dataset = vendored_reference.generate_dataset()
+def test_crop_padded_patch_matches_the_frozen_sample_crops():
+    """The digest was taken from the original dataset helper on this exact grid."""
     rng = np.random.default_rng(3)
     grid = (rng.random((40, 40)) < 0.15).astype(np.uint8)
-    for center in ((20, 20), (0, 0), (39, 39), (5, 30)):
-        mine = crop_padded_patch(grid, center[0], center[1], size=16)
-        theirs = generate_dataset.get_padded_patch(grid, center[0], center[1], size=16)
-        assert np.array_equal(mine, theirs.astype(mine.dtype))
+    crops = [crop_padded_patch(grid, c[0], c[1], size=16)
+             for c in ((20, 20), (0, 0), (39, 39), (5, 30))]
+    assert [int(crop.sum()) for crop in crops] == [47, 203, 187, 89]
+    digest = hashlib.sha256(b"".join(np.ascontiguousarray(c).tobytes()
+                                     for c in crops)).hexdigest()
+    assert digest == ("fb4c759c185ba8ae6f3126ac373d9a8a68aadc0622fcb0a4dc46183931619c51")
 
 
 def test_obstacle_boundary_points_marks_the_shell():
@@ -136,10 +138,12 @@ def test_resample_occupancy_patch_keeps_the_centre_on_the_station():
 
 
 # --------------------------------------------------------------------------- ellipse
-def test_quadratic_form_matches_the_frozen_reference():
-    parse_neural_iris_output = vendored_reference.neural_iris().geometry.parse_neural_iris_output
+def test_quadratic_form_matches_the_frozen_label_vector():
+    # Frozen from the original parse_neural_iris_output on this vector.
+    p_ref = np.array([[0.015911975759804284, 0.0005962652755168155],
+                      [0.0005962652755168155, 0.02957708596851718]])
+    c_ref = np.array([62.0629997253418, 78.05690002441406])
     vector = np.array([-1.937, 14.0569, 33.78, 62.948, -0.99905, -0.04351], dtype=np.float32)
-    p_ref, c_ref = parse_neural_iris_output(vector)
     p_mine, c_mine = ellipse_from_vector(vector, 128, center_precision="float32")
     assert np.array_equal(p_mine, np.asarray(p_ref, dtype=float))
     assert np.array_equal(c_mine, np.asarray(c_ref, dtype=float))
@@ -311,14 +315,18 @@ def test_center_reachable_is_zero_on_a_ray():
     assert reachable[1] == pytest.approx(0.0, abs=1e-9)
 
 
-def test_render_soft_ellipse_mask_agrees_with_the_frozen_renderer():
-    render_reference = vendored_reference.neural_iris().geometry.render_soft_ellipse_mask
+def test_render_soft_ellipse_mask_matches_the_frozen_renderer():
+    """The digest was taken from the original renderer on these two vectors."""
     grid_x, grid_y = make_grid(128)
     vectors = torch.tensor([[1.5, -2.5, 14.0, 9.0, 0.6, 0.8],
                             [-3.0, 4.0, 20.0, 6.0, -0.3, 0.95]])
     mine = render_soft_ellipse_mask(vectors, grid_x, grid_y, size=128, temperature=10.0)
-    theirs = render_reference(vectors, grid_x, grid_y, size=128, temperature=10.0)
-    assert torch.equal(mine, theirs)
+    assert mine.shape == (2, 128, 128)
+    assert float(mine[0, 64, 64]) == pytest.approx(0.9998711347579956, abs=1e-6)
+    assert float(mine[0, 0, 0]) == 0.0
+    digest = hashlib.sha256(np.ascontiguousarray(mine.numpy().astype(np.float32))
+                            .tobytes()).hexdigest()
+    assert digest == ("364d93d76ea776560c31a3473a331f4621f8e20a95ce9195625897898139aa65")
 
 
 # -------------------------------------------------------------------- parity baseline

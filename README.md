@@ -130,10 +130,10 @@ gauge-planner plan --map data\data_20230908-113959_10k_maps_100_traj\maze_occu_2
 
 | 内容 | 位置 | 体量 |
 |---|---|---|
-| Neural-IRIS 推理代码 + 权重 + 训练配置 | `third_party/Neural-IRIS/` | 43.3 MB |
+| 凸安全区域库 `iris_region`（源码见 `iris_region/`）+ 两份算法权重 | `third_party/iris_region/` | 90.5 MB |
 | DiPPeR 网络复现代码 + 权重 | `third_party/dipper/` | 320.7 MB |
 
-Neural-IRIS 是上游副本；`third_party/dipper/` 是本项目对上游 DiPPeR 的纯 Python 推理复现，不是上游源码副本。保留了哪些、删了哪些，见 `third_party/README.md`。
+`third_party/iris_region/` 是 `iris_region/` 的安装副本，原来的 `Neural-IRIS` 与 `ray_iris` 两棵参照树已在 2026-12 并入它并删除；`third_party/dipper/` 是本项目对上游 DiPPeR 的纯 Python 推理复现，不是上游源码副本。保留了哪些、删了哪些，见 `third_party/README.md`。
 
 ## 目录外的资产
 

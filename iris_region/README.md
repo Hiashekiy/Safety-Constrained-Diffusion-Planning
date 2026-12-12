@@ -36,7 +36,6 @@ iris_region/                    project directory
 │                               predictor.py accelerate.py cli.py
 ├── models/                     free_center.pth  ray_center.pth
 ├── tools/                      build_dataset.py  build_ray_features.py  visualize_dataset.py
-│                               build_vendored_snapshot.py
 ├── docs/                       library.md  ray_experiment_report.md  ray_contract.md
 ├── data/                       iris-dataset (patches, labels, splits) and ray-cache (sdf, rays)
 └── tests/                      test_common  test_free_center  test_ray_center  test_predictor
@@ -44,10 +43,8 @@ iris_region/                    project directory
 
 `third_party/iris_region/` is not part of this tree. It is the deployed copy the workspace
 runs: the `iris_region` package extracted from the built wheel
-(`dist/iris_region-1.1.0-py3-none-any.whl`), imported by
-`src/safety_diffusion/sampling/ray_iris_adapter.py`. `third_party/ray_iris/` stays next to it as
-the frozen single-algorithm reference snapshot; `tools/build_vendored_snapshot.py` regenerates
-that snapshot, and `--check` only reports drift and writes nothing.
+(`dist/iris_region-1.1.0-py3-none-any.whl`) plus the two checkpoints, imported by
+`src/safety_diffusion/sampling/neural_iris_adapter.py` and its `ray_iris_adapter.py` subclass.
 
 ## Installation
 
@@ -229,18 +226,9 @@ distance. Field-by-field reference and the unit rules: [`docs/library.md`](docs/
 - `third_party/iris_region/` is the deployment copy the main project imports through
   `src/safety_diffusion/sampling/ray_iris_adapter.py`; it is the package extracted from the
   wheel, so replacing it means reinstalling the wheel, not editing files in place.
-- `third_party/ray_iris/` is the frozen ray-only reference snapshot. The geometry test still
-  imports its `rays` module, so it stays in the tree. It is generated, not hand-edited:
-
-```bash
-python tools/build_vendored_snapshot.py           # regenerate
-python tools/build_vendored_snapshot.py --check   # report drift only
-```
-
-  The adapter's default backend is `ray_iris`. `GAUGE_IRIS_BACKEND=neural_iris` still selects the
-  older Neural-IRIS model, which now resolves to `third_party/Neural-IRIS`. The generated snapshot
-  reproduces the pre-generation outputs on 20 stations bit for bit, including the half-space face
-  counts.
+- Both backends of the main project now run this package: `ray_iris` maps onto `ray_center` and
+  `neural_iris` onto `free_center`. `GAUGE_IRIS_BACKEND` still selects between them, and the frozen
+  snapshot trees the project used to carry are gone.
 
 ## Ray-initialised centre: results and limits
 
@@ -276,10 +264,10 @@ This repository ships no figures: the plots produced during the experiment were 
 python -m pytest tests -q
 ```
 
-53 tests pass and none is skipped. The parity gates no longer depend on the removed
-`src/neural_iris` tree: the region parity is checked against `tests/data/parity_baseline.npz`,
-frozen on 2026-12-12 from output that had already been verified bit for bit, and `free_center`
-additionally against the vendored original under `third_party/Neural-IRIS`.
+56 tests pass and none is skipped. The parity gates need no reference tree on disk: the region
+parity is checked against `tests/data/parity_baseline.npz`, frozen on 2026-12-12 from output that
+had already been verified bit for bit, and the conventions inherited from the original
+implementation are pinned as frozen literals and digests inside the test files.
 
 ## Documentation
 

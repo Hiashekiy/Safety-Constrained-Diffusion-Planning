@@ -12,7 +12,8 @@ VENDOR_DIR = PKG_DIR / "_vendor"
 VENDOR_THIRD_PARTY = VENDOR_DIR / "third_party"
 
 BASE_WEIGHT = "model_logg_epoch_5_batch_71999.pth"
-IRIS_WEIGHT = "neural_iris_net_best.pth"
+IRIS_WEIGHT = "free_center.pth"
+LEGACY_IRIS_WEIGHTS = ("neural_iris_net_best.pth",)
 SIDE_WEIGHT = "gauge_side_branch.pt"
 FULL_STATE_WEIGHT = "full_state.pt"
 
@@ -23,7 +24,7 @@ ENV_IRIS = "GAUGE_PLANNER_NEURAL_IRIS_CHECKPOINT"
 ENV_SIDE = "GAUGE_PLANNER_SIDE_CHECKPOINT"
 ENV_FULL = "GAUGE_PLANNER_FULL_STATE"
 
-_VENDOR_ROOTS = ("dipper/src", "Neural-IRIS", "field-guided-search/src")
+_VENDOR_ROOTS = ("dipper/src", "iris_region", "field-guided-search/src")
 
 
 class WeightsNotFound(FileNotFoundError):
@@ -33,7 +34,7 @@ class WeightsNotFound(FileNotFoundError):
 def ensure_vendored_paths() -> List[Path]:
     """Put the vendored third-party source roots on sys.path (idempotent).
 
-    The vendored project modules expect `dipper`, `src.neural_iris` and
+    The vendored project modules expect `dipper`, `iris_region` and
     `field_guided_search` to be importable by their upstream names, which is how
     the repository makes them available too.
     """
@@ -61,7 +62,7 @@ def weight_search_dirs() -> List[Path]:
     dirs.append(PKG_DIR / "weights")
     for parent in PKG_DIR.parents:
         dirs.append(parent / "third_party" / "dipper" / "models")
-        dirs.append(parent / "third_party" / "Neural-IRIS" / "models")
+        dirs.append(parent / "third_party" / "iris_region" / "iris_region" / "assets" / "models")
         dirs.append(parent / "outputs" / "gauge_train_160c_centroid_s0p1")
         dirs.append(parent / "outputs" / "gauge_train_160c_s0p1")
         dirs.append(parent / "outputs" / "constrained_low_noise_schedule_expanded")
@@ -92,6 +93,19 @@ def resolve_checkpoint(name: str, explicit: Optional[str | Path] = None,
     raise WeightsNotFound(
         f"{name} not found. Put it in one of these directories, pass the path explicitly, "
         f"or set {ENV_WEIGHTS}:\n{listing}")
+
+
+def resolve_iris_checkpoint(explicit: Optional[str | Path] = None,
+                           env_name: Optional[str] = None) -> Path:
+    """The region weights under the current filename, then any pre-rename copy."""
+    names = (IRIS_WEIGHT,) + LEGACY_IRIS_WEIGHTS
+    first_error: Optional[WeightsNotFound] = None
+    for index, name in enumerate(names):
+        try:
+            return resolve_checkpoint(name, explicit if index == 0 else None, env_name)
+        except WeightsNotFound as exc:
+            first_error = first_error or exc
+    raise first_error
 
 
 def doctor() -> Dict[str, object]:

@@ -5,7 +5,7 @@ data:
   pairing_csv: data/traj_map_pairing.csv
 
 neural_iris:
-  repo: third_party/Neural-IRIS
+  repo: third_party/iris_region
   crop_m: 2.0
   patch_size: 128
 

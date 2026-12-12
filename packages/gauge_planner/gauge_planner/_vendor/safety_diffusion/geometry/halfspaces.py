@@ -70,6 +70,31 @@ def halfspaces_from_vertices(vertices: np.ndarray) -> Tuple[np.ndarray, np.ndarr
     return normalise_halfspaces(normals, offsets)
 
 
+def axes_from_matrices(p_mats: np.ndarray, scale: float):
+    """Batched eigendecomposition of the ellipse quadratic forms.
+
+    -> (a (N,), b (N,), theta (N,)) with the same convention as
+    NeuralIRISAdapter._axes_from_matrix: descending eigenvalue is the major axis, the
+    semi-axes are scale / eigenvalue, and theta points along the major axis.
+    """
+    p = np.asarray(p_mats, dtype=np.float64)
+    n = p.shape[0]
+    if n == 0:
+        return np.zeros(0), np.zeros(0), np.zeros(0)
+    try:
+        evals, evecs = np.linalg.eigh(p)
+    except np.linalg.LinAlgError:
+        return np.zeros(n), np.zeros(n), np.zeros(n)
+    order = np.argsort(evals, axis=1)[:, ::-1]
+    evals = np.clip(np.take_along_axis(evals, order, axis=1), 1e-12, None)
+    rows = np.arange(n)
+    major = evecs[rows, :, order[:, 0]]
+    a_axis = float(scale) / evals[:, 0]
+    b_axis = float(scale) / evals[:, 1]
+    theta = np.arctan2(major[:, 1], major[:, 0])
+    return a_axis, b_axis, theta
+
+
 def vertices_from_halfspaces(A: np.ndarray, bias: np.ndarray, interior: np.ndarray) -> np.ndarray:
     """Vertices of the bounded polygon described by the halfspaces."""
     A, bias = normalise_halfspaces(A, bias)

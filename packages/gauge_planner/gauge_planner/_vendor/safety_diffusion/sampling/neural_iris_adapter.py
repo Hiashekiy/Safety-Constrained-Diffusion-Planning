@@ -1,10 +1,14 @@
-"""Adapter around the vendored Neural-IRIS module (Neural-IRIS/).
+"""Adapter around the packaged iris_region library: the free-centre algorithm.
 
-Neural-IRIS predicts one inscribed ellipse per square patch and turns it into a
-convex safe region by adding one separating halfspace per obstacle boundary
-pixel.  Both steps stay inside the module; this adapter only (a) crops a metric
-patch around a station, (b) resamples it to the patch size the network was
-trained on and (c) maps the returned pixel-space geometry back to metres.
+iris_region predicts one inscribed ellipse per square patch and turns it into a convex
+safe region by adding one separating halfspace per obstacle boundary pixel. The library
+lives in third_party/iris_region and is reached through iris_region.load_predictor; this
+module keeps the class names the pipeline imports and does the metric bookkeeping:
+crop the patch around a station, resample it to the patch size the network was trained
+on, and map the returned patch-cell geometry back to metres.
+
+NeuralIRISAdapter runs the free-centre model. RayIRISAdapter in ray_iris_adapter changes
+only the algorithm, to the ray-initialised one.
 """
 
 from __future__ import annotations
@@ -16,7 +20,10 @@ from typing import List, Optional, Sequence
 
 import numpy as np
 
-from ..geometry.halfspaces import AREA_EPS, ordered_ring
+from ..geometry.batch import (areas_batch, contains_batch, pad_halfspaces, patches_batch,
+                              vertices_from_halfspaces_batch)
+from ..geometry.halfspaces import AREA_EPS
+
 
 def _find_dir(*names: str) -> Path:
     for parent in Path(__file__).resolve().parents:
@@ -27,9 +34,9 @@ def _find_dir(*names: str) -> Path:
     raise RuntimeError(f"{names} not found above {Path(__file__).resolve()}")
 
 
-_NEURAL_IRIS = _find_dir("third_party/Neural-IRIS", "Neural-IRIS")
-if str(_NEURAL_IRIS) not in sys.path:
-    sys.path.insert(0, str(_NEURAL_IRIS))
+_IRIS_REGION_ROOT = _find_dir("third_party/iris_region")
+if str(_IRIS_REGION_ROOT) not in sys.path:
+    sys.path.insert(0, str(_IRIS_REGION_ROOT))
 
 
 class NeuralIRISError(RuntimeError):
@@ -39,7 +46,6 @@ class NeuralIRISError(RuntimeError):
 @dataclass
 class NeuralIRISRegion:
     """One station ellipse and convex safe region, all in metres."""
-
     centre: np.ndarray              # (2,) ellipse centre, world metres
     a: float                        # major semi-axis, metres
     b: float                        # minor semi-axis, metres
@@ -61,7 +67,9 @@ class NeuralIRISRegion:
 
 
 class NeuralIRISAdapter:
-    """Crop a metric patch, run Neural-IRIS, return metre-scale safe regions."""
+    """Crop a metric patch, run iris_region, return metre-scale safe regions."""
+
+    ALGORITHM = "free_center"
 
     def __init__(
         self,
@@ -76,10 +84,20 @@ class NeuralIRISAdapter:
         self.patch_size = int(patch_size)
         self.device = device
         try:
-            from src.neural_iris import infer_safe_region_batch_halfspaces
+            import iris_region
         except Exception as exc:  # pragma: no cover - import guard
-            raise NeuralIRISError(f"Neural-IRIS is not importable: {exc!r}") from exc
-        self._batch = infer_safe_region_batch_halfspaces
+            raise NeuralIRISError(
+                f"iris_region is not importable from {_IRIS_REGION_ROOT}: {exc!r}") from exc
+        try:
+            self._predictor = iris_region.load_predictor(
+                self.ALGORITHM, checkpoint=model_path, device=device)
+        except Exception as exc:  # pragma: no cover - weight guard
+            raise NeuralIRISError(
+                f"iris_region cannot load {self.ALGORITHM}: {exc!r}") from exc
+        if self._predictor.patch_size != self.patch_size:
+            raise NeuralIRISError(
+                f"iris_region {self.ALGORITHM} runs patch_size {self._predictor.patch_size}, "
+                f"not {self.patch_size}")
         self.model_path = model_path
 
     @property
@@ -114,111 +132,64 @@ class NeuralIRISAdapter:
     ) -> List[NeuralIRISRegion]:
         """One safe region per station, in metres.
 
-        A region is only returned when Neural-IRIS produced usable halfspaces
-        (finite, bounded polygon with positive area) *and* the seed station lies
-        inside it. Otherwise `NeuralIRISError` is raised naming the station
-        index: there is no fallback region, because the crop rectangle has never
-        been separated from the obstacles and is not a safe set.
+        iris_region returns Regions in patch cells: the halfspaces are divided by the cell
+        size, their bias is shifted by A @ origin, and the centre becomes origin + cell * c,
+        with origin the lower-left corner of the crop. Vertices come from the pairwise line
+        intersections of the halfspaces. A station whose halfspaces are unusable raises
+        NeuralIRISError naming the station index; there is no fallback region because the
+        crop rectangle has never been separated from the obstacles and is not a safe set.
         """
         if on_invalid != "raise":
             raise ValueError(f"unknown on_invalid policy: {on_invalid!r}; only 'raise' is supported")
         centres_m = np.atleast_2d(np.asarray(centres_m, dtype=np.float64))
         if centres_m.size == 0:
             return []
-        patches = np.stack([self.patch(blocked, resolution_m, c) for c in centres_m])
-        a_mat, b_vec, p_mat, c_pix = self._batch(
-            patches, patch_size=self.patch_size, device=self.device, model_path=self.model_path
-        )
+        patches = patches_batch(blocked, resolution_m, centres_m, self.crop_m, self.patch_size)
+        regions = self._predictor.predict_regions(patches, batch_size=batch_size)
+        if len(regions) != len(centres_m):
+            raise NeuralIRISError(
+                f"iris_region returned {len(regions)} regions for {len(centres_m)} stations")
+
+        for index, region in enumerate(regions):
+            A_cells, bias_cells = region.halfspaces
+            if A_cells is None or bias_cells is None or np.size(A_cells) == 0:
+                raise NeuralIRISError(
+                    f"station {index}: iris_region returned no halfspaces for the crop at "
+                    f"{centres_m[index].tolist()} m"
+                )
 
         scale = self.cell_m
-        half = 0.5 * self.crop_m
-        regions: List[NeuralIRISRegion] = []
-        for index, (centre, A_px, bias_px, P_px, c_px) in enumerate(
-                zip(centres_m, a_mat, b_vec, p_mat, c_pix)):
-            origin = np.array([centre[0] - half, centre[1] - half], dtype=np.float64)
-            if A_px is None or bias_px is None:
-                raise NeuralIRISError(
-                    f"station {index}: Neural-IRIS returned no halfspaces for the crop at "
-                    f"{centre.tolist()} m"
-                )
-            A = np.asarray(A_px, dtype=np.float64) / scale
-            bias = np.asarray(bias_px, dtype=np.float64) + A @ origin
-            if not (np.all(np.isfinite(A)) and np.all(np.isfinite(bias))):
-                raise NeuralIRISError(
-                    f"station {index}: Neural-IRIS halfspaces are not finite"
-                )
-            c_world = origin + scale * np.asarray(c_px, dtype=np.float64)
-            a_axis, b_axis, theta = self._axes_from_matrix(np.asarray(P_px, dtype=np.float64), scale)
-            vertices = self._vertices(A, bias, c_world)
-            if vertices is None or len(vertices) < 3:
-                raise NeuralIRISError(
-                    f"station {index}: Neural-IRIS region is not a bounded polygon"
-                )
-            reg = NeuralIRISRegion(
-                centre=c_world, a=a_axis, b=b_axis, theta=theta,
-                A=A, bias=bias, vertices=vertices, station_covered=False,
-            )
-            if reg.area() <= AREA_EPS:
-                raise NeuralIRISError(
-                    f"station {index}: Neural-IRIS region has non-positive area "
-                    f"{reg.area():.3e} m^2"
-                )
-            reg.station_covered = bool(reg.contains(centre[None, :])[0])
-            if not reg.station_covered:
-                raise NeuralIRISError(
-                    f"station {index}: seed station {centre.tolist()} m is outside the "
-                    "generated safe region"
-                )
-            regions.append(reg)
-        return regions
+        origin = centres_m - 0.5 * self.crop_m
+        A_pad, bias_pad, counts = pad_halfspaces(
+            [(region.halfspaces[0], region.halfspaces[1]) for region in regions])
+        A = A_pad / scale
+        bias = bias_pad + (A @ origin[:, :, None])[..., 0]
+        if not (np.all(np.isfinite(A)) and np.all(np.isfinite(bias))):
+            raise NeuralIRISError("iris_region halfspaces are not finite")
+        c_cells = np.stack([np.asarray(region.center_cells, dtype=np.float64).reshape(2)
+                            for region in regions])
+        c_world = origin + scale * c_cells
+        a_axis = np.array([region.semi_axis_major_cells for region in regions],
+                          dtype=np.float64) * scale
+        b_axis = np.array([region.semi_axis_minor_cells for region in regions],
+                          dtype=np.float64) * scale
+        theta = np.array([region.angle_rad for region in regions], dtype=np.float64)
+        vertices, vertex_counts = vertices_from_halfspaces_batch(A, bias, counts)
+        short = np.flatnonzero(vertex_counts < 3)
+        if short.size:
+            raise NeuralIRISError(
+                f"station {int(short[0])}: iris_region region is not a bounded polygon")
+        areas = areas_batch(vertices, vertex_counts)
+        flat = np.flatnonzero(areas <= AREA_EPS)
+        if flat.size:
+            index = int(flat[0])
+            raise NeuralIRISError(
+                f"station {index}: iris_region region has non-positive area {areas[index]:.3e} m^2")
+        covered = contains_batch(A, bias, counts, centres_m)
 
-    # -- helpers ---------------------------------------------------------
-    @staticmethod
-    def _vertices(A: np.ndarray, bias: np.ndarray, interior: np.ndarray) -> Optional[np.ndarray]:
-        """Vertices of {x : Ax <= bias} from the pairwise line intersections.
-
-        Every vertex of a convex polygon is the intersection of two edge lines,
-        so the pairs are solved in one numpy call and filtered by feasibility.
-        A Neural-IRIS region has 6 to 8 halfspaces, which makes this exact and
-        about twenty times cheaper than a qhull round trip per region; the 80
-        regions of one sample are built on every request.
-        """
-        del interior  # kept for signature compatibility with the qhull version
-        A = np.asarray(A, dtype=np.float64)
-        bias = np.asarray(bias, dtype=np.float64).reshape(-1)
-        m = len(A)
-        if m < 3:
-            return None
-        left, right = np.triu_indices(m, 1)
-        a1, a2 = A[left], A[right]
-        determinant = a1[:, 0] * a2[:, 1] - a1[:, 1] * a2[:, 0]
-        usable = np.abs(determinant) > 1e-12
-        if not usable.any():
-            return None
-        a1, a2 = a1[usable], a2[usable]
-        b1, b2 = bias[left][usable], bias[right][usable]
-        det = determinant[usable]
-        x = (b1 * a2[:, 1] - b2 * a1[:, 1]) / det
-        y = (a1[:, 0] * b2 - a2[:, 0] * b1) / det
-        candidates = np.stack([x, y], axis=1)
-        tolerance = 1e-9 * max(1.0, float(np.max(np.abs(bias))))
-        feasible = np.all(candidates @ A.T <= bias + tolerance, axis=1)
-        points = candidates[feasible]
-        if len(points) < 3:
-            return None
-        return ordered_ring(points)
-
-    @staticmethod
-    def _axes_from_matrix(P_px: np.ndarray, scale: float):
-        """Neural-IRIS returns P with eigenvalues 1/axis in patch pixels (get_ellipse_points inverts P)."""
-        try:
-            evals, evecs = np.linalg.eigh(P_px)
-        except np.linalg.LinAlgError:
-            return 0.0, 0.0, 0.0
-        order = np.argsort(evals)[::-1]    # descending eigenvalue = major axis
-        evals = np.clip(evals[order], 1e-12, None)
-        major = evecs[:, order[0]]
-        a_axis = float(scale / evals[0])
-        b_axis = float(scale / evals[1])
-        theta = float(np.arctan2(major[1], major[0]))
-        return a_axis, b_axis, theta
+        return [NeuralIRISRegion(centre=c_world[i], a=float(a_axis[i]), b=float(b_axis[i]),
+                                 theta=float(theta[i]),
+                                 A=A[i, :counts[i]], bias=bias[i, :counts[i]],
+                                 vertices=vertices[i, :vertex_counts[i]],
+                                 station_covered=bool(covered[i]))
+                for i in range(len(centres_m))]

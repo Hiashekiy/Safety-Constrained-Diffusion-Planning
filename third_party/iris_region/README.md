@@ -9,4 +9,5 @@
   `python zipfile -e dist/iris_region-1.1.0-py3-none-any.whl third_party/iris_region` 重新展开。
 - 换版本时重新解包，不要就地改文件。
 
-与它并列的 `third_party/ray_iris` 是冻结的单算法参照快照，仅供几何测试与对照使用。
+主项目两个后端（`neural_iris` → `free_center`、`ray_iris` → `ray_center`）都通过这个部署副本运行；
+原先与它并列的 `third_party/ray_iris` 与 `third_party/Neural-IRIS` 两棵快照树已删除。

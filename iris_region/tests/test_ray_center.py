@@ -1,9 +1,9 @@
 """ray_center: the frozen baseline, chunk stability and the algorithm's own invariants.
 
 The historical reference was src/neural_iris/ray_runtime.py driven by
-models/ray_ellipse_net_safe.pth, which is now models/ray_center.pth. The legacy tree was
-removed in the 2026 cleanup and third_party/Neural-IRIS never carried the ray runtime, so
-ray_center has no independent implementation left to compare against. Its drift gate is the
+models/ray_ellipse_net_safe.pth, which is now models/ray_center.pth. Both legacy trees are gone
+and neither carried an independent ray implementation, so ray_center has no reference to compare
+against. Its drift gate is the
 frozen baseline in tests/data/parity_baseline.npz instead: the library's own float64 output on
 the first 200 test patches, frozen on 2026-12-12 and compared at 1e-6.
 """

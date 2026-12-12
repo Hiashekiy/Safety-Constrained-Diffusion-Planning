@@ -53,9 +53,9 @@ iris_region/                        项目目录
     └── test_predictor.py
 ```
 
-`examples/` 已于收尾时整目录删除（闭环 MPC 示例随旧 `src/planner` 移除后已无可用代码），
-车辆参数见 `third_party/Neural-IRIS/config/config.json`。目录本身的 `Neural-IRIS` 现已改名为
-`iris_region`，本节的名称与签名不受影响。
+`examples/` 已于收尾时整目录删除（闭环 MPC 示例随旧 `src/planner` 移除后已无可用代码）。
+当时的车辆参数取自 `third_party/Neural-IRIS/config/config.json`，这份配置随那棵树在 2026-12 一并
+删除。目录本身的 `Neural-IRIS` 现已改名为 `iris_region`，本节的名称与签名不受影响。
 
 ## 3 命名规则
 
@@ -135,5 +135,5 @@ python -m iris_region benchmark --algorithm ray_center --stations 80
 2. `predict_regions` 分块结果与逐条结果一致。判据用 `precision="float64"` 跑（同一批 200 个 patch，batch_size=1 与 64 对比，差 < 1e-6）；float32 下另报一份差，只作记录不设阈——实测 float32 的差异来自 oneDNN 按 batch 形状换卷积算法，半长轴约 63 cell 的 1 ulp 就是 3.8e-6，绝对阈值 1e-6 在 float32 下对任何实现都不可达。
 3. `predict_trajectory` 在 80 个 station 上返回 80 个 Region，全部正面积，`station_inside` 全为 True。
 4. 加速证据：80 station 的 stations/s，单线程 vs 批量，CPU 与 GPU 各一份；并给出 `half_precision` 开关的影响。
-5. `third_party/iris_region`（wheel 解出的部署副本）作为默认后端可用，且与旧的 `third_party/ray_iris` 快照在同一批 station 上输出一致：实测 80 个真实 station 上 A、bias、中心逐位相同，用时 CPU 0.380 s 对 0.387 s、CUDA 0.043 s 对 0.045 s。
+5. `third_party/iris_region`（wheel 解出的部署副本）作为默认后端可用，且同一批 station 上的输出与直接运行 `iris_region/iris_region` 一致；主项目原先并排的 `third_party/ray_iris` 与 `third_party/Neural-IRIS` 两棵参照树已删除，删除前最后一次对照是 80 个真实 station 上 A、bias、中心逐位相同。
 6. `pytest iris_region/tests -q` 全绿。

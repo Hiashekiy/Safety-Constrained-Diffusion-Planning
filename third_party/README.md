@@ -1,22 +1,17 @@
 # 第三方代码
 
-Neural-IRIS 是上游仓库的副本；dipper 是本项目对上游 DiPPeR 的纯 Python 推理复现（不是上游源码副本）。两者都只保留推理与训练需要的部分。原始仓库仍在 `D:\ProjectDirectory\Gauge_Diffusion_Convex_Polygon\` 下同名目录，删除的东西那里都还在。
+两棵树：`iris_region` 是本仓库维护的凸安全区域库（源码在 `iris_region/iris_region`，这里是它安装后的副本，含两份权重），`dipper` 是本项目对上游 DiPPeR 的纯 Python 推理复现（不是上游源码副本）。两者都只保留推理与训练需要的部分。
 
-## Neural-IRIS（43.3 MB）
+## iris_region（90.5 MB）
 
 | 保留 | 内容 |
 |---|---|
-| `src/neural_iris/` | 推理主体：`runtime.py`（`infer_safe_region_batch_halfspaces`）、`safe_region.py`（`generate_safe_region`） |
-| `src/dataset/`、`src/planner/` | 数据集构造与 MPC 规划示例 |
-| `models/neural_iris_net_best.pth` | 42.7 MB，唯一权重 |
-| `config/config.json` | 训练超参：`map_size=512`、`resolution_m_per_cell=0.25` |
-| `scripts/train/`、`scripts/demo/` | 复现训练与演示 |
-| `logs/` | 自带评测指标（iou 0.8334、center_error_px 2.53、collision_rate 9.84%） |
-| `README.md`、`README.zh-CN.md`、`LICENSE`、`requirements.txt` | 文档与许可 |
+| `iris_region/` | 安装后的包：`predictor.py`（`load_predictor`、`predict_regions`）、`region.py`（半空间→顶点与面积）、`common/`（椭圆、半空间批量几何、射线投射、栅格）、`free_center/`、`ray_center/` 两套算法各自的网络与配置 |
+| `iris_region/assets/models/free_center.pth` | 42.7 MB，原 `neural_iris_net_best.pth`，中心直接回归的算法 |
+| `iris_region/assets/models/ray_center.pth` | 43.4 MB，原 `ray_ellipse_net_safe.pth`，中心约束在射线上的算法 |
+| `iris_region-1.1.0.dist-info/` | wheel 安装记录与 `RECORD` |
 
-删除的部分（原仓库仍有）：`data/` 267.4 MB（iris-dataset、street-map、_readme_verify 验证集）、`cpp/` 42.7 MB（C++ 向量化实现与 ONNX 导出）、`assets/` 7.6 MB（演示 gif/mp4）。另外删掉了复制过来的 `.git`（54 MB）。
-
-需要训练数据或 C++ 版本时，从原仓库 `D:\ProjectDirectory\Gauge_Diffusion_Convex_Polygon\Neural-IRIS` 取。
+权重按 MD5 与原两棵树逐字节相同，改名只为与算法名对齐。
 
 ## dipper（320.7 MB）
 
@@ -34,8 +29,12 @@ Neural-IRIS 是上游仓库的副本；dipper 是本项目对上游 DiPPeR 的�
 
 ```python
 import sys
-sys.path.insert(0, "third_party/dipper/src")     # from dipper.checkpoint import load_policy
-sys.path.insert(0, "third_party/Neural-IRIS")     # from src.neural_iris import ...
+sys.path.insert(0, "third_party/dipper/src")        # from dipper.checkpoint import load_policy
+sys.path.insert(0, "third_party/iris_region")       # import iris_region
 ```
 
-本工程的 `sampling/neural_iris_adapter.py` 会自己向上搜索 `third_party/Neural-IRIS`（找不到再找仓库根的 `Neural-IRIS`），不需要手工加路径。
+本工程的 `src/safety_diffusion/sampling/neural_iris_adapter.py` 会自己向上搜索 `third_party/iris_region`，不需要手工加路径；`ray_iris_adapter.py` 只是把算法换成 `ray_center`。
+
+## 历史
+
+2026-12 删除了 `third_party/Neural-IRIS/`（43.3 MB）与 `third_party/ray_iris/`（43.6 MB）两棵树，能力与权重全部并入 `iris_region`。旧文档里提到的 `D:\ProjectDirectory\Gauge_Diffusion_Convex_Polygon\Neural-IRIS` 目录已不存在，需要上游原始工程时从 Neural-IRIS 的公开仓库取。

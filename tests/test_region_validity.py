@@ -40,9 +40,17 @@ def _free_map(size: int = 100) -> np.ndarray:
     return np.zeros((size, size), dtype=np.uint8)
 
 
-def _adapter_with(batch_output) -> NeuralIRISAdapter:
+def _predicted(halfspaces, centre_cells, major=30.0, minor=20.0, theta=0.0) -> SimpleNamespace:
+    """The fields the adapter reads off one iris_region Region."""
+    return SimpleNamespace(halfspaces=halfspaces,
+                           center_cells=np.asarray(centre_cells, dtype=np.float64),
+                           semi_axis_major_cells=major, semi_axis_minor_cells=minor,
+                           angle_rad=theta)
+
+
+def _adapter_with(regions) -> NeuralIRISAdapter:
     adapter = NeuralIRISAdapter(crop_m=CROP_M, patch_size=PATCH, device="cpu")
-    adapter._batch = lambda *args, **kwargs: batch_output
+    adapter._predictor.predict_regions = lambda patches, batch_size=None: list(regions)
     return adapter
 
 
@@ -50,11 +58,8 @@ def test_missing_halfspaces_raise_instead_of_returning_the_crop_box():
     centres = np.array([[5.0, 5.0], [5.1, 5.0], [5.2, 5.0]])
     c_px = np.array([64.0, 64.0])          # patch pixel of the seed station
     bias_px = NORMALS @ c_px + 20.0        # 20 px half width around the station
-    a_list = [NORMALS, NORMALS, None]
-    b_list = [bias_px, bias_px, None]
-    p_list = [np.eye(2)] * 3
-    c_list = [c_px] * 3
-    adapter = _adapter_with((a_list, b_list, p_list, c_list))
+    good = _predicted((NORMALS, bias_px), c_px)
+    adapter = _adapter_with([good, good, _predicted((None, None), c_px)])
     with pytest.raises(NeuralIRISError) as excinfo:
         adapter.infer(_free_map(), centres, resolution_m=0.1, batch_size=3)
     assert "station 2" in str(excinfo.value)
@@ -64,17 +69,17 @@ def test_non_finite_halfspaces_raise():
     centres = np.array([[5.0, 5.0]])
     bad = NORMALS.copy()
     bad[0, 0] = np.nan
-    adapter = _adapter_with(([bad], [np.zeros(4)], [np.eye(2)], [np.array([64.0, 64.0])]))
+    adapter = _adapter_with([_predicted((bad, np.zeros(4)), np.array([64.0, 64.0]))])
     with pytest.raises(NeuralIRISError):
         adapter.infer(_free_map(), centres, resolution_m=0.1, batch_size=1)
 
 
 def test_station_outside_region_is_reported_without_rejecting_it():
     centres = np.array([[5.0, 5.0]])
-    # The ellipse centre sits at patch pixel (10, 10), far from the seed station.
+    # The ellipse centre sits at patch pixel (10, 10), far from the seed station at 64.
     c_px = np.array([10.0, 10.0])
     bias_px = NORMALS @ c_px + 2.0
-    adapter = _adapter_with(([NORMALS], [bias_px], [np.eye(2)], [c_px]))
+    adapter = _adapter_with([_predicted((NORMALS, bias_px), c_px)])
     [region] = adapter.infer(_free_map(), centres, resolution_m=0.1, batch_size=1)
     assert not region.station_covered
     assert region.area() > 0.0

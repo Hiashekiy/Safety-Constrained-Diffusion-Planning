@@ -34,7 +34,6 @@ iris_region/                    项目目录
 │                               predictor.py accelerate.py cli.py
 ├── models/                     free_center.pth  ray_center.pth
 ├── tools/                      build_dataset.py  build_ray_features.py  visualize_dataset.py
-│                               build_vendored_snapshot.py
 ├── docs/                       library.md  ray_experiment_report.md  ray_contract.md
 ├── data/                       iris-dataset（patch、标签、splits）与 ray-cache（sdf、rays 侧车）
 └── tests/                      test_common  test_free_center  test_ray_center  test_predictor
@@ -43,9 +42,8 @@ iris_region/                    项目目录
 ## 环境安装
 
 `third_party/iris_region/` 不在这个树里：它是工作区实际运行的部署副本，内容是从打包好的
-wheel（`dist/iris_region-1.1.0-py3-none-any.whl`）解出的 `iris_region` 包，由
-`src/safety_diffusion/sampling/ray_iris_adapter.py` 导入。与它并列的 `third_party/ray_iris/`
-是冻结的单算法参照快照，由 `tools/build_vendored_snapshot.py` 生成，`--check` 只报告漂移不写盘。
+wheel（`dist/iris_region-1.1.0-py3-none-any.whl`）解出的 `iris_region` 包加两份权重，由
+`src/safety_diffusion/sampling/neural_iris_adapter.py` 及其 `ray_iris_adapter.py` 子类导入。
 
 本文所有测量都在 Python 3.10 下完成。命令都在项目目录 `iris_region/` 下执行。要从别处导入
 这个包，请把项目目录 `iris_region/` 加进 `PYTHONPATH`，而不是它的父目录：里层同名的
@@ -210,19 +208,10 @@ $2 \times 2.0 / 128$ m。`predict_regions` 收到的是已经切好的 patch，�
 - 训练脚本与库都不再保存逐轮权重：只写 best，另外 `ray_center/train.py` 每
   `train.save_every` 轮覆盖一份 `last` 快照，微调留下的就是这一份。
 - `third_party/iris_region/` 是主项目通过
-  `src/safety_diffusion/sampling/ray_iris_adapter.py` 导入的部署副本，内容就是 wheel 里的包；
+  `src/safety_diffusion/sampling/neural_iris_adapter.py` 导入的部署副本，内容就是 wheel 里的包；
   换版本要重新解包，不要就地改文件。
-- `third_party/ray_iris/` 是冻结的 ray 单算法参照快照，几何测试仍然导入它的 `rays` 模块，
-  因此保留。它是生成的，不要手改：
-
-```bash
-python tools/build_vendored_snapshot.py           # 重新生成
-python tools/build_vendored_snapshot.py --check   # 只报告漂移
-```
-
-  适配层默认后端是 `ray_iris`；`GAUGE_IRIS_BACKEND=neural_iris` 仍然选旧后端，它会解析到
-  `third_party/Neural-IRIS`。生成后的快照在 20 个 station 上的输出与生成前逐位一致，半空间
-  面数也一致。
+- 主项目两个后端现在都跑这个包：`ray_iris` 映射到 `ray_center`，`neural_iris` 映射到
+  `free_center`。`GAUGE_IRIS_BACKEND` 仍可切换，原先并排的冻结快照树已删除。
 
 ## 射线初始化中心：结论与限制
 
@@ -253,9 +242,9 @@ python tools/build_vendored_snapshot.py --check   # 只报告漂移
 python -m pytest tests -q
 ```
 
-53 个测试通过，没有跳过。一致性门不再依赖已删除的 `src/neural_iris`：区域一致性对比的是
+56 个测试通过，没有跳过。一致性门不需要磁盘上存在任何参照树：区域一致性对比的是
 `tests/data/parity_baseline.npz`（2026-12-12 冻结，来源是当时已逐位验证过的输出），
-`free_center` 另外还与 `third_party/Neural-IRIS` 里的原版实现对比。
+沿用自原实现的约定在测试文件里冻结成字面量与摘要。
 
 ## 文档索引
 

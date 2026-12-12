@@ -10,7 +10,7 @@
 现有的 `NeuralIRISNet` 直接从 128×128 占据栅格回归椭圆中心偏移 $(dx,dy)$，中心是否落在自由空间没有任何保证。这次改成：**以地图中心（当前数据集里就是 patch 中心）为原点发射 $R$ 条等角间隔射线，椭圆中心只允许落在射线上**，因此中心必然位于自由栅格上。
 
 - 参考 `PathSafe-Ellipse/` 的射线建模方式与几何期望损失，但**不搬它的网络结构**（两个 ResUNet + 注意力 + 路径级链式损失），本次只预测单个椭圆且仍有标签。
-- 只在 `Neural-IRIS/` 内改动。`third_party/Neural-IRIS`、`packages/gauge_planner/_vendor`、`src/safety_diffusion/sampling/neural_iris_adapter.py` 一律不动；现有 `NeuralIRISNet`、`src/neural_iris/model.py`、`geometry.py`、`runtime.py`、`safe_region.py` 的既有函数签名与行为保持原样，新能力只允许新增模块。
+- 当时只在 `Neural-IRIS/` 内改动，`third_party/Neural-IRIS`、`packages/gauge_planner/_vendor`、`src/safety_diffusion/sampling/neural_iris_adapter.py` 一律不动。这棵参照树已在 2026-12 删除，本节作为历史契约保留；现有 `NeuralIRISNet`、`src/neural_iris/model.py`、`geometry.py`、`runtime.py`、`safe_region.py` 的既有函数签名与行为保持原样，新能力只允许新增模块。
 
 ## 2 坐标与单位
 

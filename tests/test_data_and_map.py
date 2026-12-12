@@ -19,7 +19,7 @@ pytestmark = pytest.mark.skipif(
 SHIFTED = (200, 0)          # pairing CSV: maze_200 traj_0 was planned on maze_199
 NEURAL_IRIS_WEIGHTS = (
     DEFAULT_DATA_DIR.parents[2] / "Safety-Constrained Diffusion Planning"
-    / "third_party" / "Neural-IRIS" / "models" / "neural_iris_net_best.pth"
+    / "third_party" / "iris_region" / "iris_region" / "assets" / "models" / "free_center.pth"
 )
 
 

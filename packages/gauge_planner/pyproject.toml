@@ -32,7 +32,10 @@ include = ["gauge_planner*"]
 [tool.setuptools.package-data]
 gauge_planner = [
   "_vendor/third_party/dipper/src/dipper/*.py",
-  "_vendor/third_party/Neural-IRIS/src/*.py",
-  "_vendor/third_party/Neural-IRIS/src/neural_iris/*.py",
+  "_vendor/third_party/iris_region/iris_region/*.py",
+  "_vendor/third_party/iris_region/iris_region/common/*.py",
+  "_vendor/third_party/iris_region/iris_region/free_center/*.py",
+  "_vendor/third_party/iris_region/iris_region/ray_center/*.py",
+  "_vendor/third_party/iris_region/iris_region/*/*.json",
   "_vendor/third_party/field-guided-search/src/field_guided_search/*.py",
 ]

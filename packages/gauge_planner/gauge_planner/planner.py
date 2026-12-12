@@ -26,8 +26,8 @@ import numpy as np
 from .corridor import Corridor
 from .mapio import MAP_SPAN_M, OccupancyMap, load_occupancy
 from .paths import (BASE_WEIGHT, ENV_BASE, ENV_FULL, ENV_IRIS, ENV_SIDE, FULL_STATE_WEIGHT,
-                    IRIS_WEIGHT, SIDE_WEIGHT, WeightsNotFound, ensure_vendored_paths,
-                    resolve_checkpoint)
+                    SIDE_WEIGHT, WeightsNotFound, ensure_vendored_paths, resolve_checkpoint,
+                    resolve_iris_checkpoint)
 
 ensure_vendored_paths()
 
@@ -214,7 +214,7 @@ class GaugePlanner:
         policy.to(self.device).eval()
         self.checkpoints["base"] = str(base_path)
 
-        iris_path = resolve_checkpoint(IRIS_WEIGHT, self.neural_iris_checkpoint, ENV_IRIS)
+        iris_path = resolve_iris_checkpoint(self.neural_iris_checkpoint, ENV_IRIS)
         self.checkpoints["neural_iris"] = str(iris_path)
         self._adapter = NeuralIRISAdapter(crop_m=self.crop_m, patch_size=self.patch_size,
                                           model_path=str(iris_path), device="cpu")
