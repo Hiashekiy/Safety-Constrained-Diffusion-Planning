@@ -10,7 +10,7 @@ package only depends on NumPy.
 """
 
 from .types import (
-    Command,
+    Command, VehicleState, ControlRequest,
     ControllerConfig,
     ControllerState,
     ControlResult,
@@ -35,7 +35,7 @@ from .solver import SolveOutcome, solve_hold, solve_tracking
 from .controller import MPCCController
 
 __all__ = [
-    "Command",
+    "Command", "VehicleState", "ControlRequest",
     "ControllerConfig",
     "ControllerState",
     "ControlResult",

@@ -91,7 +91,7 @@
       <h2>跟踪</h2>
       <div class="row">
         <label for="track-speed">巡航 m/s</label>
-        <input id="track-speed" type="number" value="0.4" min="0.05" step="0.05">
+        <input id="track-speed" type="number" value="0.4" max="10" min="0.05" step="0.05">
         <label for="track-horizon">步数</label>
         <input id="track-horizon" type="number" value="30" min="5" step="5">
         <label for="track-margin">约束收缩 m</label>
@@ -109,7 +109,7 @@
       <h2>实时仿真</h2>
       <div class="row">
         <label for="live-speed">跟踪速度 m/s</label>
-        <input id="live-speed" type="number" value="0.4" min="0.05" step="0.05">
+        <input id="live-speed" type="number" value="0.4" max="10" min="0.05" step="0.05">
       </div>
       <div class="row">
         <button id="live-start" type="button">开始实时</button>

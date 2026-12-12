@@ -10,9 +10,8 @@ only reported as valid when all of them hold.
 from __future__ import annotations
 
 import math
-import os
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -30,35 +29,6 @@ _SOLVER_MODE = "balance"
 _BIG = 1.0e5
 _MODULE = None
 _WARM_PROBE: Optional[bool] = None
-_OSQP: Any = None
-_COO: Any = None
-
-
-def _load_qp_backend() -> Tuple[Any, Any]:
-    """Import and cache the OSQP backend modules.
-
-    ``scipy.sparse`` costs roughly 380 ms on first import, so the import is
-    cached and warmed by :func:`prepare_backend` instead of running inside the
-    first control step.
-    """
-
-    global _OSQP, _COO
-    if _OSQP is None or _COO is None:
-        import osqp as osqp_module  # type: ignore
-        from scipy.sparse import coo_matrix as sparse_coo  # type: ignore
-
-        _OSQP = osqp_module
-        _COO = sparse_coo
-    return _OSQP, _COO
-
-
-def prepare_backend() -> None:
-    """Warm the selected QP backend so the first control step stays in budget."""
-
-    if solver_backend() == "osqp":
-        _load_qp_backend()
-
-
 class SolverUnavailable(RuntimeError):
     """Raised when the HPIPM python bindings cannot be imported."""
 
@@ -155,7 +125,6 @@ class SolveOutcome:
 def _model(cfg: ControllerConfig) -> Tuple[np.ndarray, np.ndarray]:
     h, a, b, d, e = cfg.dt, cfg.alpha, cfg.b, cfg.d, cfg.e
     eye = np.eye(2)
-    zero = np.zeros((2, 2))
     A = np.zeros((8, 8))
     A[0:2, 0:2] = eye
     A[0:2, 2:4] = d * eye
@@ -329,26 +298,6 @@ def _elapsed_ms(start: float) -> float:
     return (time.perf_counter() - start) * 1000.0
 
 
-def _dump_problem(
-    data: Dict[Tuple[str, int], np.ndarray], nx: int, nu: int, N: int
-) -> None:
-    """Debug helper: pickle one assembled OCP for offline analysis."""
-
-    import pickle
-    from pathlib import Path
-
-    directory = Path(__file__).resolve().parents[2] / "results" / "mpcc_dbg"
-    directory.mkdir(parents=True, exist_ok=True)
-    payload = {key: np.asarray(value) for key, value in data.items()}
-    with (directory / f"qp_dump_nx{nx}.pkl").open("wb") as handle:
-        pickle.dump({"data": payload, "nx": nx, "nu": nu, "N": N}, handle)
-
-
-# ---------------------------------------------------------------------------
-# tracking QP
-# ---------------------------------------------------------------------------
-
-
 def _corridor_width(corridor: NormalizedCorridor, plan: RegionPlan) -> int:
     width = 1
     for ids in plan.stage_regions[1:]:
@@ -356,261 +305,19 @@ def _corridor_width(corridor: NormalizedCorridor, plan: RegionPlan) -> int:
     return width
 
 
-_BACKEND_ENV = "MPCC_SOLVER_BACKEND"
-
-
-def solver_backend() -> str:
-    """Return the requested QP backend, ``osqp`` (default) or ``hpipm``."""
-
-    raw = os.environ.get(_BACKEND_ENV, "osqp").strip().lower()
-    return raw if raw in ("osqp", "hpipm") else "osqp"
-
-
-class _QpCollector:
-    """Records the matrices a QP solver would receive, for the OSQP backend."""
-
-    def __init__(self, nx: int, nu: int, N: int) -> None:
-        self.nx = int(nx)
-        self.nu = int(nu)
-        self.N = int(N)
-        self.data: Dict[Tuple[str, int], np.ndarray] = {}
-
-    def set(self, field: str, value: Any, stage: int) -> None:
-        self.data[(field, int(stage))] = np.array(value, dtype=float, copy=True)
-
-
-def _solve_dense_qp(
-    data: Dict[Tuple[str, int], np.ndarray],
-    nx: int,
-    nu: int,
-    N: int,
-    warm_states: Optional[np.ndarray],
-    warm_inputs: Optional[np.ndarray],
-) -> Tuple[np.ndarray, np.ndarray, int, int]:
-    """Solve one recorded OCP-structured QP with OSQP.
-
-    The stacked variable is ``z = [x_0, u_0, x_1, u_1, ..., x_N]``.  The
-    returned status follows the HPIPM convention, ``0`` when the problem was
-    solved.
-    """
-
-    osqp, coo_matrix = _load_qp_backend()
-
-    if os.environ.get("MPCC_QP_DUMP"):
-        _dump_problem(data, nx, nu, N)
-
-    offsets: List[int] = []
-    pos = 0
-    for k in range(N + 1):
-        offsets.append(pos)
-        pos += nx
-        if k < N:
-            pos += nu
-    nz = pos
-
-    p_rows: List[int] = []
-    p_cols: List[int] = []
-    p_vals: List[float] = []
-    q = np.zeros(nz)
-
-    def put(i: int, j: int, value: float) -> None:
-        p_rows.append(i)
-        p_cols.append(j)
-        p_vals.append(float(value))
-
-    def block(r0: int, c0: int, mat: Any) -> None:
-        mat = np.asarray(mat, dtype=float)
-        if mat.ndim == 1:
-            for j, value in enumerate(mat):
-                if value != 0.0:
-                    put(r0, c0 + j, value)
-            return
-        rows, cols = mat.shape
-        for i in range(rows):
-            for j in range(cols):
-                if mat[i, j] != 0.0:
-                    put(r0 + i, c0 + j, mat[i, j])
-
-    for k in range(N + 1):
-        Q = data.get(("Q", k))
-        if Q is not None:
-            block(offsets[k], offsets[k], Q)
-        qk = data.get(("q", k))
-        if qk is not None:
-            q[offsets[k] : offsets[k] + nx] += np.asarray(qk, dtype=float)
-    for k in range(N):
-        R = data.get(("R", k))
-        if R is not None:
-            block(offsets[k] + nx, offsets[k] + nx, R)
-        S = data.get(("S", k))
-        if S is not None:
-            S = np.asarray(S, dtype=float)  # (nu, nx)
-            block(offsets[k], offsets[k] + nx, S.T)
-            block(offsets[k] + nx, offsets[k], S)
-        rk = data.get(("r", k))
-        if rk is not None:
-            q[offsets[k] + nx : offsets[k] + nx + nu] += np.asarray(rk, dtype=float)
-
-    a_rows: List[int] = []
-    a_cols: List[int] = []
-    a_vals: List[float] = []
-    lower: List[float] = []
-    upper: List[float] = []
-    nrows = 0
-
-    def put_row(row: int, col: int, value: float) -> None:
-        a_rows.append(row)
-        a_cols.append(col)
-        a_vals.append(float(value))
-
-    for k in range(N):
-        A = data.get(("A", k))
-        B = data.get(("B", k))
-        b = data.get(("b", k))
-        rhs = -np.asarray(b, dtype=float) if b is not None else np.zeros(nx)
-        for i in range(nx):
-            row = nrows + i
-            if A is not None:
-                for j in range(nx):
-                    if A[i, j] != 0.0:
-                        put_row(row, offsets[k] + j, A[i, j])
-            if B is not None:
-                for j in range(nu):
-                    if B[i, j] != 0.0:
-                        put_row(row, offsets[k] + nx + j, B[i, j])
-            put_row(row, offsets[k + 1] + i, -1.0)
-        lower.extend(rhs)
-        upper.extend(rhs)
-        nrows += nx
-
-    for k in range(N + 1):
-        lbx = data.get(("lbx", k))
-        ubx = data.get(("ubx", k))
-        if lbx is None or ubx is None:
-            continue
-        for i in range(nx):
-            put_row(nrows + i, offsets[k] + i, 1.0)
-        lower.extend(lbx)
-        upper.extend(ubx)
-        nrows += nx
-    for k in range(N):
-        lbu = data.get(("lbu", k))
-        ubu = data.get(("ubu", k))
-        if lbu is None or ubu is None:
-            continue
-        for i in range(nu):
-            put_row(nrows + i, offsets[k] + nx + i, 1.0)
-        lower.extend(lbu)
-        upper.extend(ubu)
-        nrows += nu
-
-    for k in range(N + 1):
-        C = data.get(("C", k))
-        D = data.get(("D", k))
-        ug = data.get(("ug", k))
-        if ug is None:
-            continue
-        ug = np.asarray(ug, dtype=float)
-        ng = ug.shape[0]
-        for i in range(ng):
-            row = nrows + i
-            if k < N and C is not None:
-                for j in range(nu):
-                    if C[i, j] != 0.0:
-                        put_row(row, offsets[k] + nx + j, C[i, j])
-            if D is not None:
-                for j in range(nx):
-                    if D[i, j] != 0.0:
-                        put_row(row, offsets[k] + j, D[i, j])
-        lower.extend([-_BIG] * ng)
-        upper.extend(ug)
-        nrows += ng
-
-    P = coo_matrix((p_vals, (p_rows, p_cols)), shape=(nz, nz)).tocsc()
-    Amat = coo_matrix((a_vals, (a_rows, a_cols)), shape=(nrows, nz)).tocsc()
-    lo = np.asarray(lower)
-    hi = np.asarray(upper)
-    lo = np.where(lo <= -0.5 * _BIG, -np.inf, lo)
-    hi = np.where(hi >= 0.5 * _BIG, np.inf, hi)
-
-    backend = osqp.OSQP()
-    eps = float(os.environ.get("MPCC_QP_EPS", "1e-7"))
-    polish = os.environ.get("MPCC_QP_POLISH", "0") == "1"
-    backend.setup(
-        P=P,
-        q=q,
-        A=Amat,
-        l=lo,
-        u=hi,
-        eps_abs=eps,
-        eps_rel=eps,
-        max_iter=int(os.environ.get("MPCC_QP_MAX_ITER", "800")),
-        verbose=False,
-        warm_starting=True,
-        polish=polish,
-    )
-    if warm_states is not None and warm_inputs is not None:
-        try:
-            xs = np.asarray(warm_states, dtype=float).reshape(nx, N + 1)
-            us = np.asarray(warm_inputs, dtype=float).reshape(nu, N)
-        except ValueError:
-            xs = None
-            us = None
-        if xs is not None and us is not None:
-            z0 = np.zeros(nz)
-            for k in range(N + 1):
-                z0[offsets[k] : offsets[k] + nx] = xs[:, k]
-            for k in range(N):
-                z0[offsets[k] + nx : offsets[k] + nx + nu] = us[:, k]
-            backend.warm_start(x=z0)
-
-    result = backend.solve()
-    iterations = int(getattr(result.info, "iter", 0))
-    info_status = str(result.info.status)
-    if os.environ.get("MPCC_QP_DEBUG"):
-        print(
-            "osqp",
-            info_status,
-            "iter",
-            iterations,
-            "pri_res",
-            getattr(result.info, "pri_res", None),
-            "dua_res",
-            getattr(result.info, "dua_res", None),
-            "obj",
-            getattr(result.info, "obj_val", None),
-            "run",
-            getattr(result.info, "run_time", None),
-        )
-    if info_status in ("solved", "solved inaccurate"):
-        status = 0
-    elif info_status in ("primal infeasible", "dual infeasible"):
-        if os.environ.get("MPCC_QP_DEBUG") == "2":
-            np.savez(
-                os.path.join(os.environ.get("MPCC_QP_DUMP_DIR", "."), "qp_dump.npz"),
-                P=P.toarray(),
-                q=q,
-                A=Amat.toarray(),
-                l=lo,
-                u=hi,
-                offsets=np.asarray(offsets),
-                nx=nx,
-                nu=nu,
-                N=N,
-            )
-            print("qp dumped: P", P.shape, "A", Amat.shape, "finite_l", int(np.isfinite(lo).sum()), "finite_u", int(np.isfinite(hi).sum()))
-        status = 2
-    else:
-        status = 1
-    states = np.zeros((nx, N + 1))
-    inputs = np.zeros((nu, N))
-    if status == 0 and result.x is not None:
-        z = np.asarray(result.x, dtype=float)
-        for k in range(N + 1):
-            states[:, k] = z[offsets[k] : offsets[k] + nx]
-        for k in range(N):
-            inputs[:, k] = z[offsets[k] + nx : offsets[k] + nx + nu]
-    return states, inputs, status, iterations
+def _workspace(module, nx, nu, ng, N, cfg, warm, cache):
+    key = (nx, nu, ng, N, cfg, warm)
+    if cache is not None and key in cache:
+        return cache[key]
+    dim = module.hpipm_ocp_qp_dim(N)
+    _write_dims(module, dim, nx, nu, ng, N)
+    objects = (module.hpipm_ocp_qp(dim), module.hpipm_ocp_qp_sol(dim),
+               _new_solver(module, dim, cfg, warm))
+    if cache is not None:
+        if len(cache) >= 8:
+            cache.clear()
+        cache[key] = objects
+    return objects
 
 
 def solve_tracking(
@@ -627,93 +334,61 @@ def solve_tracking(
     warm_inputs: Optional[np.ndarray],
     cfg: ControllerConfig,
     remaining_ms: float,
+    cache=None,
 ) -> SolveOutcome:
-    """Solve one tracking QP and verify it.  Never raises for solver issues."""
+    """Solve one tracking QP. The controller handles native binding exceptions."""
 
     started = time.perf_counter()
     N = int(cfg.horizon)
     nx, nu = 8, 3
     x_init = np.asarray(x_init, dtype=float).reshape(-1)[:nx]
-    backend = solver_backend()
-    module = None
-    if backend == "hpipm":
-        try:
-            module = hpipm_module()
-        except SolverUnavailable as exc:
-            return SolveOutcome(ok=False, reason=Reason.QP_FAILED, detail=str(exc), elapsed_ms=_elapsed_ms(started))
-    if not plan.ok:
-        return SolveOutcome(ok=False, reason=plan.reason, detail=plan.detail, elapsed_ms=_elapsed_ms(started))
-
+    module = hpipm_module()
+    if plan is not None and not plan.ok:
+        return SolveOutcome(False, plan.reason, plan.detail)
     directions, cos_facet = _facet_directions(cfg)
     m = directions.shape[0]
     width = _corridor_width(corridor, plan)
     ng = 4 * m + width
     A, B = _model(cfg)
 
-    dim = None
-    if backend == "osqp":
-        qp: Any = _QpCollector(nx, nu, N)
-    else:
-        dim = module.hpipm_ocp_qp_dim(N)
-        _write_dims(module, dim, nx, nu, ng, N)
-        qp = module.hpipm_ocp_qp(dim)
     use_warm = bool(
         cfg.warm_start
         and warm_states is not None
         and warm_inputs is not None
         and warm_states.shape == (nx, N + 1)
-        and warm_inputs.shape == (nu, N)
+        and warm_inputs.shape == (nu, N) and warm_start_supported()
     )
+    qp, sol, solver = _workspace(module, nx, nu, ng, N, cfg, use_warm, cache)
 
     # ---- dynamics -------------------------------------------------------
     zeros8 = np.zeros(8)
-    zeros3 = np.zeros(3)
     for k in range(N):
         qp.set("A", A, k)
         qp.set("B", B, k)
         qp.set("b", zeros8, k)
 
     # ---- costs ----------------------------------------------------------
+    # All actuator terms and their cross block are constant across stages.
+    E = np.eye(8)
+    U = np.eye(3)
+    base = np.zeros((8, 8))
+    R = np.zeros((3, 3))
+    S = np.zeros((3, 8))
+    r = np.zeros(3)
+    for axis in (0, 1):
+        _add_term(base, zeros8, R, S, r, cfg.q_a,
+                  (E[4 + axis] - E[2 + axis]) / cfg.tau, U[axis] / cfg.tau, 0.)
+        R[axis, axis] += 2 * cfg.q_u / cfg.dt**2
+    R[2, 2] = 2 * cfg.q_s
     for k in range(N):
-        Q = np.zeros((8, 8))
-        q = np.zeros(8)
-        R = np.zeros((3, 3))
-        S = np.zeros((3, 8))
-        r = np.zeros(3)
-        n_k = reference.n[k]
-        t_k = reference.t[k]
-        r_k = reference.r[k]
-        s_bar = reference.s[k]
-        Ex = np.zeros(8)
-        Ex[0:2] = n_k
-        _add_term(Q, q, R, S, r, cfg.q_c, Ex, None, float(n_k @ r_k))
-        Ex = np.zeros(8)
-        Ex[0:2] = t_k
-        Ex[6] = -1.0
-        _add_term(Q, q, R, S, r, cfg.q_l, Ex, None, float(t_k @ r_k) - s_bar)
-        Ex = np.zeros(8)
-        Ex[7] = 1.0
-        _add_term(Q, q, R, S, r, cfg.q_nu, Ex, None, float(reference.nu_des[k]))
-        Ex = np.zeros(8)
-        Ex[2:4] = t_k
-        Ex[7] = -1.0
-        _add_term(Q, q, R, S, r, cfg.q_t, Ex, None, 0.0)
-        for axis in (0, 1):
-            Ex = np.zeros(8)
-            Ex[2 + axis] = -1.0 / cfg.tau
-            Ex[4 + axis] = 1.0 / cfg.tau
-            Eu = np.zeros(3)
-            Eu[axis] = 1.0 / cfg.tau
-            _add_term(Q, q, R, S, r, cfg.q_a, Ex, Eu, 0.0)
-        for axis in (0, 1):
-            Eu = np.zeros(3)
-            Eu[axis] = 1.0 / cfg.dt
-            _add_term(Q, q, R, S, r, cfg.q_u, np.zeros(8), Eu, 0.0)
-        Eu = np.zeros(3)
-        Eu[2] = 1.0
-        _add_term(Q, q, R, S, r, cfg.q_s, np.zeros(8), Eu, 0.0)
-        qp.set("Q", Q, k)
-        qp.set("q", q, k)
+        t, n, point = reference.t[k], reference.n[k], reference.r[k]
+        rows = np.zeros((4, 8))
+        rows[0, :2], rows[1, :2], rows[1, 6] = n, t, -1
+        rows[2, 7], rows[3, 2:4], rows[3, 7] = 1, t, -1
+        targets = np.array([n @ point, t @ point - reference.s[k], reference.nu_des[k], 0.])
+        weighted = rows.T * (2 * np.array([cfg.q_c, cfg.q_l, cfg.q_nu, cfg.q_t]))
+        qp.set("Q", base + weighted @ rows, k)
+        qp.set("q", -weighted @ targets, k)
         qp.set("R", R, k)
         qp.set("S", S, k)
         qp.set("r", r, k)
@@ -752,15 +427,15 @@ def solve_tracking(
             Ex = np.zeros(8)
             Ex[2 + axis] = 1.0
             _add_term(Q, q, None, None, None, cfg.q_gv, Ex, None, 0.0)
-        Ex = np.zeros(8)
-        Ex[4:6] = 1.0
-        _add_term(Q, q, None, None, None, cfg.q_gc, Ex, None, 0.0)
+            Ex = np.zeros(8)
+            Ex[4 + axis] = 1.0
+            _add_term(Q, q, None, None, None, cfg.q_gc, Ex, None, 0.0)
         Ex = np.zeros(8)
         Ex[7] = 1.0
         _add_term(Q, q, None, None, None, cfg.q_gnu, Ex, None, 0.0)
     qp.set("Q", Q, N)
     qp.set("q", q, N)
-    qp.set("b", zeros8, N)
+
 
     # ---- constraints ----------------------------------------------------
     Jbx = np.eye(8)
@@ -776,32 +451,15 @@ def solve_tracking(
         if k >= 1:
             row = _fill_velocity_rows(Dn, ug, cfg, directions, cos_facet, row)
             row = _fill_corridor_rows(Dn, ug, corridor, plan.stage_regions[k], row)
-        qp.set("C", C, k)
-        qp.set("D", Dn, k)
+        qp.set("C", Dn, k)
+        if k < N:
+            qp.set("D", C, k)
         qp.set("lg", lg, k)
         qp.set("ug", ug, k)
         qp.set("Jbx", Jbx, k)
         if k == 0:
             lbx = x_init.copy()
             ubx = x_init.copy()
-            if s0_bounds is None:
-                s_obs = float(reference.s[0])
-                window = cfg.progress_sync_window
-                lbx[6] = max(0.0, s_obs - window)
-                ubx[6] = min(path.length, s_obs + window)
-            else:
-                lbx[6] = max(0.0, min(float(s0_bounds[0]), path.length))
-                ubx[6] = max(0.0, min(float(s0_bounds[1]), path.length))
-            if lbx[6] > ubx[6]:
-                lbx[6] = ubx[6] = 0.5 * (lbx[6] + ubx[6])
-            if nu0_bounds is None:
-                lbx[7] = 0.0
-                ubx[7] = cfg.nu_max
-            else:
-                lbx[7] = max(0.0, min(float(nu0_bounds[0]), cfg.nu_max))
-                ubx[7] = max(0.0, min(float(nu0_bounds[1]), cfg.nu_max))
-            if lbx[7] > ubx[7]:
-                lbx[7] = ubx[7] = 0.5 * (lbx[7] + ubx[7])
         else:
             lbx = np.full(8, -_BIG)
             ubx = np.full(8, _BIG)
@@ -825,34 +483,16 @@ def solve_tracking(
 
     if _elapsed_ms(started) > remaining_ms:
         return SolveOutcome(ok=False, reason=Reason.TIMEOUT, detail="budget exhausted before solve", elapsed_ms=_elapsed_ms(started))
-    if backend == "osqp":
-        try:
-            states, inputs, status, iterations = _solve_dense_qp(
-                qp.data,
-                nx,
-                nu,
-                N,
-                warm_states if use_warm else None,
-                warm_inputs if use_warm else None,
-            )
-        except Exception as exc:
-            return SolveOutcome(ok=False, reason=Reason.QP_FAILED, detail=f"osqp raised: {exc}", elapsed_ms=_elapsed_ms(started))
-    else:
-        sol = module.hpipm_ocp_qp_sol(dim)
-        solver = _new_solver(module, dim, cfg, use_warm)
-        if use_warm:
-            for k in range(N + 1):
-                sol.set("x", np.ascontiguousarray(warm_states[:, k]), k)
-            for k in range(N):
-                sol.set("u", np.ascontiguousarray(warm_inputs[:, k]), k)
-        try:
-            solver.solve(qp, sol)
-        except Exception as exc:
-            return SolveOutcome(ok=False, reason=Reason.QP_FAILED, detail=f"solver raised: {exc}", elapsed_ms=_elapsed_ms(started))
-        status = int(solver.get("status"))
-        iterations = int(solver.get("iter"))
-        states, inputs = _read_solution(sol, nx, nu, N)
-    solve_ms = _elapsed_ms(started)
+    if use_warm:
+        for k in range(N + 1):
+            sol.set("x", np.ascontiguousarray(warm_states[:, k]), k)
+        for k in range(N):
+            sol.set("u", np.ascontiguousarray(warm_inputs[:, k]), k)
+    solver.solve(qp, sol)
+    status = int(solver.get("status"))
+    iterations = int(solver.get("iter"))
+    if _elapsed_ms(started) > remaining_ms:
+        return SolveOutcome(False, Reason.TIMEOUT, status=status, elapsed_ms=_elapsed_ms(started))
     if status != 0:
         return SolveOutcome(
             ok=False,
@@ -860,8 +500,9 @@ def solve_tracking(
             detail=f"qp status {status}",
             status=status,
             iterations=iterations,
-            elapsed_ms=solve_ms,
+            elapsed_ms=_elapsed_ms(started),
         )
+    states, inputs = _read_solution(sol, nx, nu, N)
     if not np.all(np.isfinite(states)) or not np.all(np.isfinite(inputs)):
         return SolveOutcome(
             ok=False,
@@ -869,7 +510,7 @@ def solve_tracking(
             detail="non-finite solution",
             status=status,
             iterations=iterations,
-            elapsed_ms=solve_ms,
+            elapsed_ms=_elapsed_ms(started),
         )
 
     outcome = _verify_tracking(
@@ -878,6 +519,8 @@ def solve_tracking(
     outcome.status = status
     outcome.iterations = iterations
     outcome.elapsed_ms = _elapsed_ms(started)
+    if outcome.elapsed_ms > remaining_ms:
+        return SolveOutcome(False, Reason.TIMEOUT, elapsed_ms=outcome.elapsed_ms)
     outcome.warm_started = use_warm
     return outcome
 
@@ -898,7 +541,7 @@ def _verify_tracking(
     tol = float(cfg.residual_tol)
     directions, cos_facet = _facet_directions(cfg)
     worst: List[Tuple[float, str]] = []
-    dynamics = 0.0
+    dynamics = float(np.max(np.abs(states[:, 0] - x_init)))
     for k in range(N):
         residual = states[:, k + 1] - (A @ states[:, k] + B @ inputs[:, k])
         dynamics = max(dynamics, float(np.max(np.abs(residual))))
@@ -954,6 +597,7 @@ def _verify_tracking(
             cfg.dt,
             cfg.tau,
         )
+        margin = min(margin, -excursion)
         worst.append((excursion - tol, f"interval check {k} region {region_id}"))
 
     distortion, jump = _linearisation_check(states, reference, path, cfg)
@@ -968,7 +612,7 @@ def _verify_tracking(
         states=states,
         inputs=inputs,
         max_dynamics_residual=dynamics,
-        max_hard_residual=float(max(violation[0], 0.0)),
+        max_hard_residual=float(max(violation[0] + tol, 0.0)),
         min_corridor_margin=margin,
         linearization_distortion=distortion,
         branch_jump=jump,
@@ -985,6 +629,8 @@ def _linearisation_check(
     """Distortion of ``r(s) ~ r_k + t_k (s - s_k)`` and branch jumps."""
 
     N = int(cfg.horizon)
+    if path.straight:
+        return 0., False
     distortion = 0.0
     jump = False
     window = cfg.progress_trust_region + 0.5
@@ -1019,6 +665,44 @@ def _linearisation_check(
 # ---------------------------------------------------------------------------
 
 
+@dataclass(frozen=True)
+class JoinTarget:
+    position: np.ndarray
+    tangent: np.ndarray
+    speed: float
+
+    def bounds(self, cfg):
+        # The forward component is a decision variable, bounded by the profile.
+        t = self.tangent
+        return (np.array([t, [-t[1], t[0]]]),
+                np.array([0., -cfg.transition_lateral_tol]),
+                np.array([self.speed, cfg.transition_lateral_tol]))
+
+
+def _transition_cost(qp, k, N, cfg, join):
+    E = np.eye(6)
+    if k == N:
+        Q = np.zeros((6, 6))
+        q = np.zeros(6)
+        for axis in (0, 1):
+            _add_term(Q, q, None, None, None, cfg.q_g, E[axis], None, join.position[axis])
+            _add_term(Q, q, None, None, None, cfg.q_gv, E[2+axis], None,
+                      join.tangent[axis] * join.speed)
+            _add_term(Q, q, None, None, None, cfg.q_gc, E[4+axis]-E[2+axis], None, 0.)
+    else:
+        # Penalize acceleration and command slew without pulling towards the
+        # new path before reaching the overlap.
+        diff = E[4:6] - E[2:4]
+        w = 2 * cfg.q_a / cfg.tau**2
+        Q = w * diff.T @ diff
+        q = np.zeros(6)
+        qp.set("S", w * diff, k)
+        qp.set("R", (w + 2 * cfg.q_u / cfg.dt**2) * np.eye(2), k)
+        qp.set("r", np.zeros(2), k)
+    qp.set("Q", Q, k)
+    qp.set("q", q, k)
+
+
 def solve_hold(
     x_init: np.ndarray,
     plan: Optional[RegionPlan],
@@ -1031,26 +715,20 @@ def solve_hold(
     cfg: ControllerConfig,
     remaining_ms: float,
     verify_geometry: bool,
+    join: Optional[JoinTarget] = None,
+    cache=None,
 ) -> SolveOutcome:
-    """Braking / hover QP on the horizontal 6 state model."""
+    """Horizontal QP shared by braking, hover and finite-horizon handovers."""
 
     started = time.perf_counter()
-    N = int(cfg.horizon)
+    N = len(plan.interval_regions) if join is not None else int(cfg.horizon)
     nx, nu = 6, 2
     x_init = np.asarray(x_init, dtype=float).reshape(-1)[:nx]
-    backend = solver_backend()
-    module = None
-    if backend == "hpipm":
-        try:
-            module = hpipm_module()
-        except SolverUnavailable as exc:
-            return SolveOutcome(ok=False, reason=Reason.QP_FAILED, detail=str(exc), elapsed_ms=_elapsed_ms(started))
-    if verify_geometry:
-        if not plan.ok:
-            return SolveOutcome(ok=False, reason=plan.reason, detail=plan.detail, elapsed_ms=_elapsed_ms(started))
-        if corridor is None:
-            return SolveOutcome(ok=False, reason=Reason.INVALID_PLAN, detail="missing corridor", elapsed_ms=_elapsed_ms(started))
-
+    if verify_geometry and (plan is None or corridor is None):
+        return SolveOutcome(False, Reason.INVALID_PLAN, "missing hold corridor")
+    module = hpipm_module()
+    if plan is not None and not plan.ok:
+        return SolveOutcome(False, plan.reason, plan.detail)
     directions, cos_facet = _facet_directions(cfg)
     m = directions.shape[0]
     width = 1
@@ -1058,26 +736,19 @@ def solve_hold(
         width = 1
         for ids in plan.stage_regions[1:]:
             width = max(width, sum(corridor.regions[i].size for i in ids))
-    ng = 4 * m + width
+    ng = 4 * m + width + (2 if join is not None else 0)
     A, B = _model6(cfg)
 
-    dim = None
-    if backend == "osqp":
-        qp: Any = _QpCollector(nx, nu, N)
-    else:
-        dim = module.hpipm_ocp_qp_dim(N)
-        _write_dims(module, dim, nx, nu, ng, N)
-        qp = module.hpipm_ocp_qp(dim)
     use_warm = bool(
         cfg.warm_start
         and warm_states is not None
         and warm_inputs is not None
         and warm_states.shape == (nx, N + 1)
-        and warm_inputs.shape == (nu, N)
+        and warm_inputs.shape == (nu, N) and warm_start_supported()
     )
+    qp, sol, solver = _workspace(module, nx, nu, ng, N, cfg, use_warm, cache)
 
     zeros6 = np.zeros(6)
-    zeros2 = np.zeros(2)
     for k in range(N):
         qp.set("A", A, k)
         qp.set("B", B, k)
@@ -1085,6 +756,9 @@ def solve_hold(
 
     hold_weight = cfg.w_terminal_scale
     for k in range(N + 1):
+        if join is not None:
+            _transition_cost(qp, k, N, cfg, join)
+            continue
         Q = np.zeros((6, 6))
         q = np.zeros(6)
         R = np.zeros((2, 2))
@@ -1097,7 +771,7 @@ def solve_hold(
                 _add_term(Q, q, R, S, r, cfg.w_v, Ex, None, 0.0)
                 Ex = np.zeros(6)
                 Ex[4 + axis] = 1.0
-                _add_term(Q, q, R, S, r, cfg.w_c, Ex, None, 0.0)
+                _add_term(Q, q, R, S, r, cfg.w_c, Ex, np.eye(2)[axis], 0.0)
                 Eu = np.zeros(2)
                 Eu[axis] = 1.0 / cfg.dt
                 _add_term(Q, q, R, S, r, cfg.w_d, np.zeros(6), Eu, 0.0)
@@ -1110,7 +784,7 @@ def solve_hold(
                 for axis in (0, 1):
                     Ex = np.zeros(6)
                     Ex[4 + axis] = 1.0
-                    _add_term(Q, q, R, S, r, cfg.w_hold_c, Ex, None, float(command_target[axis]))
+                    _add_term(Q, q, R, S, r, cfg.w_hold_c, Ex, np.eye(2)[axis], float(command_target[axis]))
             qp.set("R", R, k)
             qp.set("S", S, k)
             qp.set("r", r, k)
@@ -1130,7 +804,7 @@ def solve_hold(
         qp.set("Q", Q, k)
         qp.set("q", q, k)
 
-    qp.set("b", zeros6, N)
+
 
     Jbx = np.eye(6)
     Jbu = np.eye(2)
@@ -1146,8 +820,13 @@ def solve_hold(
             row = _fill_velocity_rows(Dn, ug, cfg, directions, cos_facet, row)
             if verify_geometry:
                 row = _fill_corridor_rows(Dn, ug, corridor, plan.stage_regions[k], row)
-        qp.set("C", C, k)
-        qp.set("D", Dn, k)
+        if join is not None and k == N:
+            rotation, lo, hi = join.bounds(cfg)
+            Dn[-2:, 2:4] = rotation
+            lg[-2:], ug[-2:] = lo, hi
+        qp.set("C", Dn, k)
+        if k < N:
+            qp.set("D", C, k)
         qp.set("lg", lg, k)
         qp.set("ug", ug, k)
         qp.set("Jbx", Jbx, k)
@@ -1157,6 +836,9 @@ def solve_hold(
         else:
             lbx = np.full(6, -_BIG)
             ubx = np.full(6, _BIG)
+        if join is not None and k == N:
+            lbx[:2] = join.position - cfg.transition_position_tol
+            ubx[:2] = join.position + cfg.transition_position_tol
         qp.set("lbx", lbx, k)
         qp.set("ubx", ubx, k)
         if command_box is not None and k >= 1:
@@ -1174,33 +856,16 @@ def solve_hold(
 
     if _elapsed_ms(started) > remaining_ms:
         return SolveOutcome(ok=False, reason=Reason.TIMEOUT, detail="budget exhausted before hold solve", elapsed_ms=_elapsed_ms(started))
-    if backend == "osqp":
-        try:
-            states, inputs, status, iterations = _solve_dense_qp(
-                qp.data,
-                nx,
-                nu,
-                N,
-                warm_states if use_warm else None,
-                warm_inputs if use_warm else None,
-            )
-        except Exception as exc:
-            return SolveOutcome(ok=False, reason=Reason.QP_FAILED, detail=f"osqp raised: {exc}", elapsed_ms=_elapsed_ms(started))
-    else:
-        sol = module.hpipm_ocp_qp_sol(dim)
-        solver = _new_solver(module, dim, cfg, use_warm)
-        if use_warm:
-            for k in range(N + 1):
-                sol.set("x", np.ascontiguousarray(warm_states[:, k]), k)
-            for k in range(N):
-                sol.set("u", np.ascontiguousarray(warm_inputs[:, k]), k)
-        try:
-            solver.solve(qp, sol)
-        except Exception as exc:
-            return SolveOutcome(ok=False, reason=Reason.QP_FAILED, detail=f"solver raised: {exc}", elapsed_ms=_elapsed_ms(started))
-        status = int(solver.get("status"))
-        iterations = int(solver.get("iter"))
-        states, inputs = _read_solution(sol, nx, nu, N)
+    if use_warm:
+        for k in range(N + 1):
+            sol.set("x", np.ascontiguousarray(warm_states[:, k]), k)
+        for k in range(N):
+            sol.set("u", np.ascontiguousarray(warm_inputs[:, k]), k)
+    solver.solve(qp, sol)
+    status = int(solver.get("status"))
+    iterations = int(solver.get("iter"))
+    if _elapsed_ms(started) > remaining_ms:
+        return SolveOutcome(False, Reason.TIMEOUT, status=status, elapsed_ms=_elapsed_ms(started))
     if status != 0:
         return SolveOutcome(
             ok=False,
@@ -1210,6 +875,7 @@ def solve_hold(
             iterations=iterations,
             elapsed_ms=_elapsed_ms(started),
         )
+    states, inputs = _read_solution(sol, nx, nu, N)
     if not np.all(np.isfinite(states)) or not np.all(np.isfinite(inputs)):
         return SolveOutcome(
             ok=False,
@@ -1231,9 +897,19 @@ def solve_hold(
         B,
         verify_geometry,
     )
+    if join is not None and outcome.ok:
+        rotation, lo, hi = join.bounds(cfg)
+        speed = rotation @ states[2:4, -1]
+        residual = max(float(np.max(np.abs(states[:2, -1] - join.position))) - cfg.transition_position_tol,
+                       float(np.max(lo - speed)), float(np.max(speed - hi)))
+        outcome.max_hard_residual = max(outcome.max_hard_residual, residual)
+        if residual > cfg.residual_tol:
+            return SolveOutcome(False, Reason.HARD_VIOLATION, "terminal join residual")
     outcome.status = status
     outcome.iterations = iterations
     outcome.elapsed_ms = _elapsed_ms(started)
+    if outcome.elapsed_ms > remaining_ms:
+        return SolveOutcome(False, Reason.TIMEOUT, elapsed_ms=outcome.elapsed_ms)
     outcome.warm_started = use_warm
     return outcome
 
@@ -1249,11 +925,11 @@ def _verify_hold(
     B: np.ndarray,
     verify_geometry: bool,
 ) -> SolveOutcome:
-    N = int(cfg.horizon)
+    N = inputs.shape[1]
     tol = float(cfg.residual_tol)
     directions, cos_facet = _facet_directions(cfg)
     worst: List[Tuple[float, str]] = []
-    dynamics = 0.0
+    dynamics = float(np.max(np.abs(states[:, 0] - x_init)))
     for k in range(N):
         residual = states[:, k + 1] - (A @ states[:, k] + B @ inputs[:, k])
         dynamics = max(dynamics, float(np.max(np.abs(residual))))
@@ -1296,6 +972,7 @@ def _verify_hold(
                 cfg.dt,
                 cfg.tau,
             )
+            margin = min(margin, -excursion)
             worst.append((excursion - tol, f"interval check {k} region {region_id}"))
 
     violation = max(worst, key=lambda item: item[0])
@@ -1308,6 +985,6 @@ def _verify_hold(
         states=states,
         inputs=inputs,
         max_dynamics_residual=dynamics,
-        max_hard_residual=float(max(violation[0], 0.0)),
+        max_hard_residual=float(max(violation[0] + tol, 0.0)),
         min_corridor_margin=margin,
     )

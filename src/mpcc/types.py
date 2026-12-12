@@ -10,7 +10,7 @@ from __future__ import annotations
 import hashlib
 import math
 from dataclasses import dataclass, replace
-from enum import Enum
+from enum import IntEnum
 from typing import Any, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
@@ -60,12 +60,12 @@ class Reason:
     )
 
 
-class Command(str, Enum):
+class Command(IntEnum):
     """The three externally visible instructions."""
 
-    UPDATE = "UPDATE"
-    CONTINUE = "CONTINUE"
-    HOVER = "HOVER"
+    UPDATE = 1
+    CONTINUE = 0
+    HOVER = 2
 
 
 # ---------------------------------------------------------------------------
@@ -134,10 +134,12 @@ class Corridor:
     margin_m: float = 0.0
 
     def __post_init__(self) -> None:
-        arc = np.array(self.arc_length, dtype=float, copy=True).reshape(-1)
+        arc = np.array(self.arc_length, dtype=float, copy=True)
+        if arc.ndim != 1:
+            raise ValueError("Corridor.arc_length must be one-dimensional")
         if not np.all(np.isfinite(arc)):
             raise ValueError("Corridor.arc_length contains non-finite values")
-        regions = tuple(self.regions)
+        regions = tuple(self.region_from_any(r) for r in self.regions)
         for region in regions:
             if not isinstance(region, Region):
                 raise ValueError("Corridor.regions must contain Region objects")
@@ -287,6 +289,12 @@ class ControllerConfig:
     linearization_tolerance_m: float = 0.25
     brake_speed_profile_ds_m: float = 0.1
     max_tracking_solves: int = 2
+    stop_retry_speed_tol: float = .01
+    transition_enabled: bool = True
+    transition_max_steps: int = 60
+    transition_lookahead_m: float = 1.5
+    transition_position_tol: float = .04
+    transition_lateral_tol: float = .06
 
     def __post_init__(self) -> None:
         def positive(name: str) -> None:
@@ -298,6 +306,19 @@ class ControllerConfig:
             if not (isinstance(value, (int, float)) and value >= 0):
                 raise ValueError(f"{name} must be non-negative")
 
+        for name, value in vars(self).items():
+            if value is not None and not math.isfinite(value):
+                raise ValueError(f"{name} must be finite")
+        for name in ("horizon", "polygon_facets", "solver_iter_max", "goal_confirm_steps",
+                     "region_search_stations", "max_tracking_solves"):
+            if not isinstance(getattr(self, name), (int, np.integer)):
+                raise ValueError(f"{name} must be an integer")
+        if not isinstance(self.transition_max_steps, int) or self.transition_max_steps < 10:
+            raise ValueError("transition_max_steps must be an integer >= 10")
+        positive("stop_retry_speed_tol")
+        positive("transition_lookahead_m")
+        positive("transition_position_tol")
+        positive("transition_lateral_tol")
         positive("dt")
         positive("tau")
         positive("v_cruise")
@@ -456,13 +477,26 @@ class MPCCRequest:
     def resolved_command(self) -> Command:
         if isinstance(self.command, Command):
             return self.command
-        return Command(str(self.command).upper())
+        return Command[self.command.upper()] if isinstance(self.command, str) else Command(self.command)
 
 
 @dataclass(frozen=True)
 class StepDebug:
     """Diagnostics of one controller cycle.  Missing values are ``None``."""
 
+    detail: str = ""
+    assumed_previous: bool = False
+    stopping_for_update: bool = False
+    pending_path_id: Optional[int] = None
+    stopped_cycles: int = 0
+    retried_from_stop: bool = False
+    transitioning: bool = False
+    transition_steps: int = 0
+    join_progress: Optional[float] = None
+    direct_failure: Optional[str] = None
+    previous_intervals: int = 0
+    corridor_path_id: Optional[int] = None
+    predicted_states: Optional[np.ndarray] = None
     reason: str = ""
     command: str = ""
     active_path_id: Optional[int] = None
@@ -522,3 +556,18 @@ class ControlResult:
             "reason": self.reason,
             "debug": None if self.debug is None else self.debug.as_dict(),
         }
+
+
+@dataclass(frozen=True)
+class VehicleState:
+    position: np.ndarray
+    velocity: np.ndarray
+    yaw: float
+
+    def validated(self):
+        p = as_float_array(self.position, (3,), "position")
+        v = as_float_array(self.velocity, (3,), "velocity")
+        return ControllerState(p[:2], v[:2], float(self.yaw), p[2], v[2]).validated()
+
+
+ControlRequest = MPCCRequest

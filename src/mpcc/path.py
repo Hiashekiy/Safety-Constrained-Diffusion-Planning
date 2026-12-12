@@ -74,6 +74,7 @@ class Polyline:
             raise InvalidPlan(Reason.INVALID_PLAN, "duplicate vertices survived merging")
         self.seg_len = seg_len
         self.dirs = deltas / seg_len[:, None]
+        self.straight = bool(np.allclose(self.dirs, self.dirs[0], atol=1e-10, rtol=0))
         self.cum = np.concatenate(([0.0], np.cumsum(seg_len)))
         self.length = float(self.cum[-1])
         if not math.isfinite(self.length) or self.length <= 0.0:
@@ -160,28 +161,17 @@ class Polyline:
         if s_hi - s_lo < _EPS:
             s_lo = min(s_lo, self.length)
             s_hi = min(self.length, s_lo + _EPS)
-        candidates: List[Tuple[float, float, int, np.ndarray]] = []
         i0 = self._segment_index(s_lo)
-        i1 = self._segment_index(s_hi)
-        for i in range(i0, i1 + 1):
-            start = self.points[i]
-            direction = self.dirs[i]
-            length = float(self.seg_len[i])
-            lo = max(s_lo, float(self.cum[i]))
-            hi = min(s_hi, float(self.cum[i + 1]))
-            if hi < lo - _EPS:
-                continue
-            t = float(np.dot(p - start, direction))
-            s = float(self.cum[i]) + min(max(t, 0.0), length)
-            s = min(max(s, lo), hi)
-            q = start + (s - float(self.cum[i])) * direction
-            distance = float(np.linalg.norm(p - q))
-            candidates.append((distance, s, i, direction))
-        if not candidates:  # pragma: no cover - defensive
-            raise InvalidPlan(Reason.INVALID_PLAN, "projection window is empty")
-        candidates.sort(key=lambda item: item[0])
-        d_min = candidates[0][0]
-        ties = [item for item in candidates if item[0] <= d_min + max(0.0, tie_m)]
+        i1 = self._segment_index(s_hi) + 1
+        seg = slice(i0, i1)
+        delta = p - self.points[seg]
+        dirs = self.dirs[seg]
+        offset = np.einsum("ij,ij->i", delta, dirs).clip(0, self.seg_len[seg])
+        arc = (self.cum[seg] + offset).clip(s_lo, s_hi)
+        residual = delta - (arc - self.cum[seg])[:, None] * dirs
+        dist = np.sqrt(np.einsum("ij,ij->i", residual, residual))
+        indices = np.flatnonzero(dist <= dist.min() + max(0., tie_m))
+        ties = [(dist[j], arc[j], i0 + j, dirs[j]) for j in indices]
         ambiguous = False
         if len(ties) > 1:
             s_span = max(item[1] for item in ties) - min(item[1] for item in ties)
@@ -218,20 +208,11 @@ class Polyline:
         """Nearest arc length and distance over the whole polyline."""
 
         p = np.asarray(point, dtype=float).reshape(2)
-        best_s = 0.0
-        best_d = float("inf")
-        for i in range(self.seg_len.size):
-            start = self.points[i]
-            direction = self.dirs[i]
-            length = float(self.seg_len[i])
-            t = float(np.dot(p - start, direction))
-            s = float(self.cum[i]) + min(max(t, 0.0), length)
-            q = start + (s - float(self.cum[i])) * direction
-            d = float(np.linalg.norm(p - q))
-            if d < best_d:
-                best_d = d
-                best_s = s
-        return best_s, best_d
+        delta = p - self.points[:-1]
+        t = np.clip(np.einsum("ij,ij->i", delta, self.dirs), 0, self.seg_len)
+        dist = np.linalg.norm(delta - t[:, None] * self.dirs, axis=1)
+        i = int(dist.argmin())
+        return float(self.cum[i] + t[i]), float(dist[i])
 
 
 # ---------------------------------------------------------------------------
@@ -290,7 +271,7 @@ def normalise_corridor(
         corridor = Corridor.from_payload(corridor)
     except (KeyError, TypeError, ValueError) as exc:
         raise InvalidPlan(Reason.INVALID_PLAN, f"corridor payload: {exc}") from exc
-    arc = np.asarray(corridor.arc_length, dtype=float).reshape(-1)
+    arc = np.array(corridor.arc_length, dtype=float, copy=True).reshape(-1)
     regions = list(corridor.regions)
     if arc.size == 0:
         raise InvalidPlan(Reason.INVALID_PLAN, "corridor has no stations")
@@ -301,7 +282,7 @@ def normalise_corridor(
         )
     if not np.all(np.isfinite(arc)):
         raise InvalidPlan(Reason.INVALID_PLAN, "corridor arc length is not finite")
-    if float(np.min(np.diff(arc))) < -endpoint_tol:
+    if np.any(np.diff(arc) < 0):
         raise InvalidPlan(Reason.INVALID_PLAN, "corridor arc length is not non-decreasing")
     if abs(float(arc[0])) > endpoint_tol:
         raise InvalidPlan(Reason.INVALID_PLAN, f"corridor does not start at 0 ({arc[0]:.6f})")
@@ -366,11 +347,15 @@ def speed_profile(path: Polyline, cfg: ControllerConfig) -> Tuple[np.ndarray, np
     count = max(2, int(math.ceil(path.length / ds)) + 1)
     stations = np.linspace(0.0, path.length, count)
     v_curve_limit = min(cfg.v_cruise, cfg.nu_max, cfg.v_max, cfg.c_max)
-    V = np.empty(count, dtype=float)
-    for i, s in enumerate(stations):
-        kappa = abs(path.curvature(float(s), cfg.curvature_window_m))
-        v_curve = math.sqrt(cfg.a_lat / max(kappa, 1e-6))
-        V[i] = min(v_curve_limit, v_curve)
+    def directions_at(arc):
+        indices = np.searchsorted(path.cum, arc, side="right") - 1
+        return path.dirs[indices.clip(0, len(path.dirs) - 1)]
+
+    lo = np.maximum(0, stations - cfg.curvature_window_m / 2)
+    hi = np.minimum(path.length, stations + cfg.curvature_window_m / 2)
+    cosine = np.einsum("ij,ij->i", directions_at(lo), directions_at(hi))
+    curvature = np.arccos(cosine.clip(-1, 1)) / (hi - lo)
+    V = np.minimum(v_curve_limit, np.sqrt(cfg.a_lat / np.maximum(curvature, 1e-6)))
     V[-1] = 0.0
     for i in range(count - 2, -1, -1):
         gap = float(stations[i + 1] - stations[i])
@@ -396,6 +381,36 @@ def _contains(region: NormalizedRegion, point: np.ndarray, margin: float) -> boo
     return region.clearance(point) >= margin
 
 
+def _allocation_points(corridor, points, stations, overlap):
+    """Find local witnesses for region selection when the reference grazes a wall.
+
+    Only move nominal samples inside the original polygon. The QP still uses
+    the original reference, measured initial state and unmodified inset faces.
+    Shared endpoints and continuous motion are checked independently.
+    """
+    witnesses = points.copy()
+    for j, (point, arc) in enumerate(zip(points, stations)):
+        i = corridor.station_index(arc)
+        if i + 1 < corridor.station_count and arc - corridor.stations[i] > corridor.stations[i+1] - arc:
+            i += 1
+        for index in corridor.station_regions[i]:
+            region = corridor.regions[index]
+            slack = region.A @ point - region.bias
+            if slack.max() > corridor.margin_m + 1e-8:
+                continue
+            candidate = point.copy()
+            for _ in range(8):
+                face = slack.argmax()
+                if slack[face] <= -overlap:
+                    break
+                candidate -= (slack[face] + overlap + 1e-6) * region.A[face]
+                slack = region.A @ candidate - region.bias
+            if slack.max() <= -overlap and np.linalg.norm(candidate - point) <= corridor.margin_m + overlap + 1e-5:
+                witnesses[j] = candidate
+                break
+    return witnesses
+
+
 def plan_regions(
     corridor: NormalizedCorridor,
     measured_p: np.ndarray,
@@ -413,6 +428,8 @@ def plan_regions(
     search = int(cfg.region_search_stations)
     stations = corridor.station_count
     regions = corridor.regions
+    if corridor.margin_m > 0 and overlap > 0:
+        nominal_p = _allocation_points(corridor, nominal_p, nominal_s, overlap)
 
     candidates: List[List[int]] = []
     for j in range(horizon):
@@ -435,7 +452,7 @@ def plan_regions(
             kept.append(region_id)
         candidates.append(kept)
         if not kept:
-            if j == 0 and is_new_path:
+            if j == 0 and is_new_path and not any(_contains(regions[i], measured_p, 0) for i in ids):
                 return RegionPlan(
                     ok=False,
                     reason=Reason.OUTSIDE_NEW_CORRIDOR,
@@ -461,10 +478,8 @@ def plan_regions(
             best = inf
             best_parent = -1
             for prev_id, prev_cost in costs[j - 1].items():
-                if min(
-                    regions[prev_id].clearance(node),
-                    regions[region_id].clearance(node),
-                ) < 0.0:
+                # Both selected regions contain the shared nominal node.
+                if corridor.region_arc[prev_id] > corridor.region_arc[region_id]:
                     continue
                 penalty = 0.0 if prev_id == region_id else _SWITCH_PENALTY
                 total = prev_cost + penalty

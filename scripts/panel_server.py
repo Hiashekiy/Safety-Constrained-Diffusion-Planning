@@ -1,4 +1,4 @@
-"""Interactive panel: pick a map, click a start and a goal, watch the diffusion.
+r"""Interactive panel: pick a map, click a start and a goal, watch the diffusion.
 
 The panel is a local page served on 127.0.0.1; the browser draws it, this module
 runs the pipeline. One request runs the whole main path: the network guidance
@@ -66,7 +66,8 @@ GET /api/track?speed=&accel_max=&horizon=
      "trail": [[x, y], ...],                        # one point per control step
      "steps": [{"p": [x, y], "v": [vx, vy], "s": float, "e": float,
                 "pred": [[x, y], ...]}],            # prediction horizon of that step
-     "summary": {"contour_rms_m": float, "contour_max_m": float,
+     "summary": {"finished": result.finished, "reason": result.reason,
+                                      "contour_rms_m": float, "contour_max_m": float,
                  "flight_time_s": float, "solve_ms_mean": float}}
 
 Coordinates: the *_unit fields are in the network's [-1, 1] box, everything else
@@ -95,6 +96,8 @@ from scipy.ndimage import median_filter
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
+from mpcc import (Command, ControllerConfig, ControlRequest, Corridor,
+                  MPCCController, Polyline, VehicleState)
 from safety_diffusion.data import MazeDataset
 from safety_diffusion.data.gauge_dataset import trajectory_window
 from safety_diffusion.data.traj_map import wall_hits
@@ -136,8 +139,6 @@ TRAJECTORY_LENGTH = 160
 SPIKE_MEDIAN_WINDOW = 5
 SPIKE_THRESHOLD_M = 0.02
 SWITCH_T = NUM_TIMESTEPS - GUIDANCE_STEPS
-MPCC_DIR = ROOT / "catkin_ws_rb2025_team1/src/graduation_robocup/scripts/gauge"
-"""MPCC modules live in the catkin workspace; the panel imports them lazily."""
 TRACK_LAG_TAU = 0.15
 LIVE_RATE_HZ = 10.0
 """Control rate of the replay and of the live session."""
@@ -146,6 +147,7 @@ REPLAN_INTERVAL_DEFAULT = 0.0
 """Seconds between simulated replans during a track replay; 0 disables them."""
 """Uniform inward offset applied to every corridor facet, in metres."""
 DEFAULT_TRACK_SPEED = 0.4
+PANEL_SPEED_LIMIT = 10.0
 """First-order lag used to model how PX4's velocity loop follows a setpoint."""
 STATIC_FILES = {"/": ("index.html", "text/html; charset=utf-8"),
                 "/index.html": ("index.html", "text/html; charset=utf-8"),
@@ -166,17 +168,45 @@ def to_metres(points_unit: np.ndarray) -> np.ndarray:
 
 
 def mpcc_config(cruise: float, horizon: int, accel_max: Optional[float] = None):
-    """The one cost the panel uses, for the replay and the live session alike."""
-    from mpcc_core import MpccConfig
-    return MpccConfig(horizon=int(horizon), dt=1.0 / LIVE_RATE_HZ,
-                      cruise_speed=float(cruise), speed_max=1.5 * float(cruise),
-                      accel_max=float(6.0 * float(cruise) / 2.0 if accel_max is None
-                                      else accel_max),
-                      jerk_max=20.0, weight_contour=1.0, weight_lag=8.0,
-                      lag_tau=TRACK_LAG_TAU,
-                      weight_speed=0.3, weight_accel=0.5, weight_jerk=0.2,
-                      weight_progress=0.1, weight_margin=1.0, margin_soft_m=0.55,
-                      terminal_scale=10.0, reference_blend=1.0)
+    return ControllerConfig(horizon=int(horizon), dt=1 / LIVE_RATE_HZ,
+                            v_cruise=float(cruise), tau=TRACK_LAG_TAU,
+                            v_max=PANEL_SPEED_LIMIT, c_max=PANEL_SPEED_LIMIT,
+                            nu_max=PANEL_SPEED_LIMIT,
+                            a_max=4.0 if accel_max is None else float(accel_max))
+
+
+def plan_update(plan, margin, identifier):
+    tube = Corridor(plan["arc_length"], plan["regions"], margin)
+    return ControlRequest(Command.UPDATE, plan["trajectory_m"], tube, identifier)
+
+
+def control_step(controller, position, velocity, yaw, request):
+    state = VehicleState(np.r_[position, 0.], np.r_[velocity, 0.], yaw)
+    result = controller.step(state, request)
+    if not result.command_valid:
+        raise RuntimeError(f"MPCC 无有效指令 {result.reason} {result.debug.detail}")
+    return result
+
+
+def transition_overlay(debug):
+    """Predicted old/new switch and terminal position, before display decimation."""
+    if not debug.transitioning:
+        return None
+    xy = debug.predicted_positions.T.round(4)
+    return {"switch": xy[debug.previous_intervals].tolist() if debug.previous_intervals else None,
+            "join": xy[-1].tolist(), "cause": debug.direct_failure}
+
+
+def advance(position, velocity, yaw, result, cfg):
+    command = result.velocity[:2]
+    return (position + cfg.d * velocity + cfg.e * command,
+            cfg.alpha * velocity + cfg.b * command,
+            yaw + cfg.dt * result.yaw_rate)
+
+
+def contour_error(path, position, progress):
+    point, _, normal = path.pose(progress)
+    return float(normal @ (position - point))
 
 
 def metres_to_unit(points_m: np.ndarray) -> np.ndarray:
@@ -349,7 +379,7 @@ class PanelCore:
                search_inflation: bool = True,
                accumulated_field: bool = False,
                alpha: Optional[float] = None,
-               clearance_beta: Optional[float] = None) -> Dict[str, Any]:
+               clearance_beta: Optional[float] = None, plan_out=None) -> Dict[str, Any]:
         if not self.ready:
             raise RuntimeError("the model is still loading")
         alpha = self.alpha if alpha is None else float(alpha)
@@ -409,33 +439,30 @@ class PanelCore:
                                          record_steps=True)
             elapsed = time.perf_counter() - started
 
-        self._remember_plan(result, trace)
         # kept so a track replay can replan from the vehicle to the same goal
-        self.last_request = {"mid": mid, "goal_unit": np.asarray(goal_unit, dtype=np.float64),
+        settings = {"mid": mid, "goal_unit": np.asarray(goal_unit, dtype=np.float64),
                              "seed": seed, "model": model,
                              "random_map_seed": random_map_seed,
                              "search_inflation": bool(search_inflation),
                              "accumulated_field": bool(accumulated_field),
                              "alpha": float(alpha), "clearance_beta": float(clearance_beta)}
         warnings.extend(self._region_warnings(trace, start_unit, goal_unit, result))
-        return self._payload(mid, seed, start_unit, goal_unit, result, trace, elapsed, warnings,
+        payload = self._payload(mid, seed, start_unit, goal_unit, result, trace, elapsed, warnings,
                              model, blocked, random_map_seed,
                              alpha=alpha, clearance_beta=clearance_beta)
 
-    def _remember_plan(self, result, trace) -> None:
-        """Keep the finished plan so /api/track can replay it without replanning."""
-        trajectory = to_metres(np.asarray(result["trajectory"][0], dtype=np.float64))
+        # Bind the displayed, smoothed trajectory to this exact inference.
+        trajectory = np.asarray(payload["final"]["points_m"], dtype=float)
         arc = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(trajectory, axis=0),
                                                               axis=1))])
-        sequence = trace.get("seq")
-        if sequence is None:
-            self.last_plan = None
-            return
-        regions = [{"A": np.asarray(region.A, dtype=np.float64).round(6).tolist(),
-                    "bias": np.asarray(region.bias, dtype=np.float64).round(6).tolist()}
-                   for region in sequence.regions]
-        self.last_plan = {"trajectory_m": trajectory.round(6).tolist(),
-                          "arc_length": arc.round(6).tolist(), "regions": regions}
+        regions = [{"A": region.A, "bias": region.bias} for region in trace["seq"].regions]
+        plan = {"trajectory_m": trajectory, "arc_length": arc, "regions": regions}
+        if plan_out is not None:
+            plan_out.update(plan)
+        else:
+            with self._run_lock:
+                self.last_plan, self.last_request = plan, settings
+        return payload
 
     def track(self, speed: Optional[float] = None, accel_max: Optional[float] = None,
               horizon: Optional[int] = None, margin: Optional[float] = None,
@@ -447,38 +474,33 @@ class PanelCore:
         that step and the prediction horizon the controller solved for, so the panel can
         draw the current state, the trail and the look-ahead.
         """
-        if self.last_plan is None:
+        with self._run_lock:
+            plan, settings = self.last_plan, self.last_request
+        if plan is None:
             raise ValueError("generate a trajectory first")
-        if str(MPCC_DIR) not in sys.path:
-            sys.path.insert(0, str(MPCC_DIR))
-        from mpcc_core import ArcLengthPath, MpccConfig
-        from mpcc_hpipm import Corridor, HpipmMpccController
-
-        plan = self.last_plan
-        trajectory = np.asarray(plan["trajectory_m"], dtype=np.float64)
+        trajectory = np.asarray(plan["trajectory_m"], dtype=float)
         constraint_margin = float(CONSTRAINT_MARGIN_DEFAULT if margin is None else margin)
-        corridor = Corridor.from_json({"arc_length": plan["arc_length"],
-                                       "regions": plan["regions"],
-                                       "margin_m": constraint_margin})
-        length = float(corridor.arc_length[-1])
+        update = plan_update(plan, constraint_margin, 0)
         cruise = float(DEFAULT_TRACK_SPEED if speed is None else speed)
         rate = LIVE_RATE_HZ
         config = mpcc_config(cruise, 30 if horizon is None else horizon, accel_max)
-        path = ArcLengthPath(trajectory, sample_ds=None)
-        controller = HpipmMpccController(path, config, corridor)
+        path = Polyline(trajectory)
+        controller = MPCCController(config)
 
         position = trajectory[0].copy()
         velocity = np.zeros(2)
         progress = 0.0
         yaw = 0.0
-        gain = (config.dt / TRACK_LAG_TAU) / (1.0 + config.dt / TRACK_LAG_TAU)
         steps = []
         trail = [position.round(4).tolist()]
         contours = []
         solves = []
         clearances = []
         corridor_used = []
-        relaxations = []
+        holding = False
+        failed_steps = 0
+        deferred = None
+        stopping = False
         replan_interval = float(REPLAN_INTERVAL_DEFAULT if replan_s is None else replan_s)
         next_replan = replan_interval
         swaps = []
@@ -488,16 +510,17 @@ class PanelCore:
         previous_command = None
         for index in range(6000):
             swapped = 0
-            if (replan_interval > 0.0 and index * config.dt >= next_replan
+            if (not stopping and replan_interval > 0.0 and index * config.dt >= next_replan
                     and index > 5 and path.length - progress > 0.6
-                    and self.last_request is not None):
+                    and settings is not None):
                 next_replan = index * config.dt + replan_interval
                 # a real replan: the vehicle's current position becomes the start, the
                 # goal is the one the last plan was generated for
-                request = dict(self.last_request)
+                request = dict(settings)
                 goal_unit = (metres_to_unit(replan_goal) if replan_goal is not None
                              else request["goal_unit"])
                 try:
+                    candidate = {}
                     payload = self.sample(request["mid"], metres_to_unit(position),
                                           goal_unit, request["seed"],
                                           model=request["model"],
@@ -505,7 +528,7 @@ class PanelCore:
                                           search_inflation=request["search_inflation"],
                                           accumulated_field=request["accumulated_field"],
                                           alpha=request["alpha"],
-                                          clearance_beta=request["clearance_beta"])
+                                          clearance_beta=request["clearance_beta"], plan_out=candidate)
                 except Exception as exc:
                     replan_warnings.append("重规划失败：%s" % exc)
                 else:
@@ -514,69 +537,78 @@ class PanelCore:
                     if hits > 0:
                         replan_warnings.append("重规划结果穿墙 %d 点，继续跟旧路径" % hits)
                     else:
-                        plan = self.last_plan
-                        previous_controller = controller
-                        trajectory = np.asarray(plan["trajectory_m"], dtype=np.float64)
-                        corridor = Corridor.from_json({
-                            "arc_length": plan["arc_length"], "regions": plan["regions"],
-                            "margin_m": constraint_margin})
-                        path = ArcLengthPath(trajectory, sample_ds=None)
-                        controller = HpipmMpccController(path, config, corridor)
-                        controller.adopt_state(previous_controller,
-                                               float(np.linalg.norm(velocity)))
-                        progress = float(path.project(position, 0.0,
-                                                      window_m=path.length)[0])
-                        swapped = 1
-                        latest_regions = payload.get("regions")
-                        swaps.append({"step": int(index), "p": position.round(4).tolist(),
-                                      "s": round(progress, 4),
-                                      "points": int(len(trajectory))})
+                        update = plan_update(candidate, constraint_margin, index)
+            request = update or ControlRequest(Command.HOVER if holding else Command.CONTINUE)
             started = time.perf_counter()
-            command = controller.step(position, velocity, progress, yaw)
+            result = control_step(controller, position, velocity, yaw, request)
             solves.append(time.perf_counter() - started)
-            progress, yaw = command["s"], command["yaw"]
-            velocity = velocity + (command["velocity"] - velocity) * gain
-            position = position + config.dt * velocity
+            debug = result.debug
+            stopping = debug.stopping_for_update
+            if stopping:
+                if update is not None:
+                    deferred, update = update, None
+                holding = False
+            elif debug.retried_from_stop:
+                update, deferred = deferred, None
+                holding = not result.success
+            if update is not None:
+                if not result.success:
+                    if not index:
+                        raise ValueError(f"MPCC 拒绝初始路径 {result.reason} {debug.detail}")
+                    replan_warnings.append(f"换路失败，制动保持 {result.reason}")
+                    holding = True
+                elif index:
+                    path = Polyline(update.trajectory)
+                    holding = False
+                    swapped = 1
+                    latest_regions = payload.get("regions")
+                    swaps.append({"step": index, "p": position.round(4).tolist(),
+                                  "s": round(debug.measured_progress, 4),
+                                  "points": len(update.trajectory)})
+                update = None
+            progress = debug.measured_progress
+            error = contour_error(path, position, progress)
+            contours.append(error)
+            position, velocity, yaw = advance(position, velocity, yaw, result, config)
             trail.append(position.round(4).tolist())
-            contours.append(float(command["contour_error"]))
-            prediction = controller.last_prediction()[:, ::2]
-            if corridor is not None:
-                normals, biases = corridor.at(float(progress))
-                clearance = float(np.min(biases - corridor.margin_m - normals @ position))
-                clearances.append(clearance)
-            else:
-                clearance = None
-            corridor_used.append(bool(command["corridor_active"]))
-            relaxations.append(float(command["corridor_relax_m"]))
+            clearance = debug.min_corridor_margin
+            clearances.append(clearance)
+            corridor_used.append(debug.geometry_verified)
+            command = result.velocity[:2]
             if swapped and previous_command is not None:
-                jumps.append(float(np.linalg.norm(command["velocity"] - previous_command)))
-            previous_command = np.array(command["velocity"], dtype=np.float64)
-            steps.append({"p": position.round(4).tolist(),
-                          "v": command["velocity"].round(4).tolist(),
-                          "s": round(float(progress), 4),
-                          "e": round(float(command["contour_error"]), 4),
-                          "c": None if clearance is None else round(clearance, 4),
-                          "on": bool(command["corridor_active"]),
-                          "r": round(float(command["corridor_relax_m"]), 3),
-                          "a": round(float(command["advance_speed"]), 3),
-                          "w": int(swapped),
-                          "pred": prediction.T.round(4).tolist()})
-            if path.length - progress < max(0.1, 0.005 * path.length):
+                jumps.append(float(np.linalg.norm(command - previous_command)))
+            previous_command = command
+            steps.append({"p": trail[-1], "v": command.round(4).tolist(),
+                          "s": round(progress, 4), "e": round(error, 4),
+                          "c": round(clearance, 4), "on": debug.geometry_verified,
+                          "a": float(debug.predicted_states[7, 1]) if debug.virtual_progress is not None else 0.,
+                          "w": swapped, "reason": result.reason,
+                          "stopping": stopping, "retried": debug.retried_from_stop,
+                          "transition_steps": debug.transition_steps, "transition": transition_overlay(debug),
+                          "pred": debug.predicted_positions[:, ::1 if debug.transitioning else 2].T.round(4).tolist()})
+            if stopping:
+                continue
+            failed_steps = 0 if result.success else failed_steps + 1
+            if failed_steps >= config.goal_confirm_steps and np.linalg.norm(velocity) < .01:
+                replan_warnings.append(f"无法继续跟踪 {result.reason} {debug.detail}")
+                break
+            if result.finished or (holding and np.linalg.norm(velocity) < .01):
                 break
         contours = np.asarray(contours)
         clearance_trace = np.asarray(clearances if clearances else [np.inf])
         return jsonable({"rate_hz": rate, "dt": config.dt, "speed": cruise,
-                         "path_length_m": round(length, 3),
-                         "margin_m": round(float(corridor.margin_m), 4),
+                         "path_length_m": round(path.length, 3),
+                         "margin_m": round(constraint_margin, 4),
                          "trail": trail,
                          "swaps": swaps,
                          "regions": latest_regions,
                          "steps": steps,
-                         "summary": {"contour_rms_m": round(float(np.sqrt(np.mean(contours ** 2))), 4),
+                         "summary": {"finished": result.finished, "reason": result.reason,
+                                      "contour_rms_m": round(float(np.sqrt(np.mean(contours ** 2))), 4),
                                       "contour_max_m": round(float(np.max(np.abs(contours))), 4),
                                       "flight_time_s": round(len(steps) * config.dt, 2),
                                       "clear_min_m": round(float(clearance_trace.min()), 4),
-                                      "violation_steps": int((clearance_trace < 0).sum()),
+                                      "violation_steps": int((clearance_trace < -config.residual_tol).sum()),
                                       "constraint_off_fraction": round(
                                           float(1.0 - np.mean(corridor_used)) if corridor_used else 0.0, 4),
                                       "replans": len(swaps),
@@ -586,10 +618,6 @@ class PanelCore:
                                                         else np.round(replan_goal, 3).tolist()),
                                       "corridor_active_fraction": round(
                                           float(np.mean(corridor_used)) if corridor_used else 0.0, 4),
-                                      "constraint_relax_max_m": round(
-                                          float(max(relax for relax in relaxations
-                                                    if relax >= 0.0)) if any(
-                                              relax >= 0.0 for relax in relaxations) else 0.0, 4),
                                       "solve_ms_mean": round(1000.0 * float(np.mean(solves)), 3)}})
 
     # -- real time -----------------------------------------------------------
@@ -786,7 +814,15 @@ class LiveSession:
         self.mid = mid
         self.random_map_seed = random_map_seed
         self.dt = 1.0 / LIVE_RATE_HZ
-        self.gain = (self.dt / TRACK_LAG_TAU) / (1.0 + self.dt / TRACK_LAG_TAU)
+        self._candidate = None
+        self._deferred = None
+        self._stopping = False
+        self._path = None
+        self._holding = False
+        self._generation = 0
+        self._reason = None
+        self._transition_steps = 0
+        self._transition = None
         self._lock = threading.RLock()
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
@@ -817,12 +853,13 @@ class LiveSession:
         self._prepare()
         with self._lock:
             self._position = np.asarray(start_m, dtype=np.float64).reshape(2)
+            self._auto_replans = 0
             self._goal_m = np.asarray(goal_m, dtype=np.float64).reshape(2)
             self._velocity = np.zeros(2)
             self._progress = 0.0
             self._trail = [self._position.round(4).tolist()]
             self._status = "规划中"
-        self._queue_plan()
+            self._queue_plan()
         self._thread = threading.Thread(target=self._loop, name="live-control", daemon=True)
         self._thread.start()
 
@@ -840,35 +877,39 @@ class LiveSession:
         if not np.isfinite(speed) or speed <= 0.0:
             raise ValueError("speed must be positive")
         with self._lock:
-            old = self._config
+            self._controller.set_cruise_speed(speed)
             self.speed = speed
-            self._config = mpcc_config(speed, 30 if old is None else old.horizon)
-            if self._controller is not None:
-                self._controller.set_config(self._config)
-        self._set_status("跟踪中")
+            self._config = self._controller.cfg
 
     def request_goal(self, goal_m) -> None:
         with self._lock:
+            if self._stopping:
+                # Hold until the newest planner output arrives, cancelling a stale retry.
+                self._deferred = None
+                self._stopping = False
+                self._holding = True
+            self._auto_replans = 0
             self._goal_m = np.asarray(goal_m, dtype=np.float64).reshape(2)
             self._status = "规划中"
-        self._queue_plan()
+            self._queue_plan()
 
     def _prepare(self) -> None:
-        if str(MPCC_DIR) not in sys.path:
-            sys.path.insert(0, str(MPCC_DIR))
+        if not np.isfinite(self.margin) or self.margin < 0:
+            raise ValueError("margin must be non-negative")
         self._config = mpcc_config(self.speed, self.horizon)
+        self._controller = MPCCController(self._config)
 
     def _queue_plan(self) -> None:
         with self._lock:
-            goal = None if self._goal_m is None else self._goal_m.copy()
-            self._pending_goal = goal
-        if goal is None:
-            return
-        if self._planner is not None and self._planner.is_alive():
-            return                       # the running worker picks up the newest goal
-        self._planner = threading.Thread(target=self._plan_worker, name="live-planner",
-                                         daemon=True)
-        self._planner.start()
+            if self._goal_m is None or self._stop.is_set():
+                return
+            self._generation += 1
+            self._candidate = None
+            self._pending_goal = self._goal_m.copy()
+            if self._planner is None:
+                self._planner = threading.Thread(target=self._plan_worker, name="live-planner",
+                                                 daemon=True)
+                self._planner.start()
 
     def _plan_request(self) -> Dict[str, Any]:
         """Model and search settings from the last generate, map identity from here.
@@ -892,8 +933,11 @@ class LiveSession:
                 goal = self._pending_goal
                 start = self._position.copy()
                 self._pending_goal = None
-            if goal is None:
-                return
+                generation = self._generation
+                if goal is None:
+                    self._planner = None
+                    return
+            plan = {}
             request = self._plan_request()
             try:
                 payload = self.core.sample(
@@ -904,10 +948,12 @@ class LiveSession:
                     search_inflation=request.get("search_inflation", True),
                     accumulated_field=request.get("accumulated_field", False),
                     alpha=request.get("alpha"),
-                    clearance_beta=request.get("clearance_beta"))
+                    clearance_beta=request.get("clearance_beta"), plan_out=plan)
             except Exception as exc:
-                self._set_status("重规划失败：%s" % exc)
-                return
+                with self._lock:
+                    if generation == self._generation:
+                        self._status = "重规划失败：%s" % exc
+                continue
             final = payload.get("final") or {}
             points = final.get("points_m") or []
             hits = int(final.get("wall_hits", 0))
@@ -926,9 +972,21 @@ class LiveSession:
             if reasons:
                 reason = "，".join(reasons)
                 self._record(start, goal, payload, adopted=False, reason=reason)
-                self._set_status("重规划结果不可用（%s），保持当前路径" % reason)
+                with self._lock:
+                    if generation == self._generation:
+                        self._status = "重规划结果不可用（%s），保持当前路径" % reason
                 continue
-            self._adopt(payload, start, goal)
+            try:
+                update = plan_update(plan, self.margin, generation)
+            except (KeyError, ValueError, TypeError) as exc:
+                self._record(start, goal, payload, False, str(exc))
+                with self._lock:
+                    if generation == self._generation:
+                        self._status = f"走廊无效 {exc}"
+                continue
+            with self._lock:
+                if generation == self._generation and not self._stop.is_set():
+                    self._candidate = (update, payload, start, goal)
 
     def _record(self, start_m, goal_m, payload: Dict[str, Any], adopted: bool,
                 reason: str = "") -> None:
@@ -956,40 +1014,82 @@ class LiveSession:
             self._log.append(entry)
             self._log = self._log[-12:]
 
-    def _adopt(self, payload: Dict[str, Any], start_m, goal_m) -> None:
-        from mpcc_core import ArcLengthPath
-        from mpcc_hpipm import Corridor, HpipmMpccController
-
-        plan = self.core.last_plan
-        if not plan:
-            self._set_status("规划结果为空")
+    def _tick(self):
+        """Called under the session lock. Only this thread advances the controller."""
+        candidate, self._candidate = self._candidate, None
+        if candidate is None and self._path is None and not self._holding:
             return
-        trajectory = np.asarray(plan["trajectory_m"], dtype=np.float64)
-        if len(trajectory) < 2:
-            self._set_status("规划结果太短")
+        if candidate is not None:
+            self._deferred = None
+            request, payload, start, goal = candidate
+        else:
+            request = ControlRequest(Command.HOVER if self._holding else Command.CONTINUE)
+        try:
+            result = control_step(self._controller, self._position, self._velocity, self._yaw, request)
+        except RuntimeError as exc:
+            if candidate:
+                self._record(start, goal, payload, False, str(exc))
+            self._prediction = []
+            self._transition = None
+            self._transition_steps = 0
+            self._reason = self._controller.last_debug.reason
+            raise
+        debug = result.debug
+        self._reason = result.reason
+        self._transition_steps = debug.transition_steps
+        self._transition = transition_overlay(debug)
+        self._stopping = debug.stopping_for_update
+        if self._stopping:
+            if candidate:
+                self._deferred, candidate = candidate, None
+            self._holding = False
+            self._status = f"换路制动中，等待停稳 {debug.stopped_cycles}/{self._config.goal_confirm_steps}"
+        elif debug.retried_from_stop:
+            candidate, self._deferred = self._deferred, None
+            self._holding = not result.success
+            if candidate:
+                request, payload, start, goal = candidate
+            self._status = "跟踪中" if result.success else f"停稳后接入失败，保持悬停 {result.reason}"
+        if candidate:
+            self._record(start, goal, payload, result.success,
+                         "停稳后接入" if debug.retried_from_stop and result.success else
+                         f"过渡接入 {debug.direct_failure}" if debug.transitioning else
+                         ("" if result.success else result.reason))
+            self._holding = not result.success
+            if result.success:
+                self._path = Polyline(request.trajectory)
+                self._path_length = self._path.length
+                self._regions = payload.get("regions")
+                self._regions_version += 1
+                self._replans += 1
+                self._swaps.append({"step": self._ticks, "p": self._position.round(4).tolist(),
+                                    "s": round(debug.measured_progress, 4)})
+                self._status = "跟踪中"
+            elif not debug.retried_from_stop:
+                self._status = f"拒绝路径，制动保持 {result.reason} {debug.detail}"
+        if self._path is not None:
+            self._progress = debug.measured_progress
+            self._contours.append(contour_error(self._path, self._position, self._progress))
+        self._prediction = debug.predicted_positions[:, ::1 if debug.transitioning else 2].T.round(4).tolist()
+        self._position, self._velocity, self._yaw = advance(
+            self._position, self._velocity, self._yaw, result, self._config)
+        self._trail.append(self._position.round(4).tolist())
+        self._ticks += 1
+        if self._holding or self._stopping or self._status == "规划中":
             return
-        corridor = Corridor.from_json({"arc_length": plan["arc_length"],
-                                       "regions": plan["regions"],
-                                       "margin_m": self.margin})
-        path = ArcLengthPath(trajectory, sample_ds=None)
-        with self._lock:
-            previous = self._controller
-            controller = HpipmMpccController(path, self._config, corridor)
-            if previous is not None:
-                controller.adopt_state(previous, float(np.linalg.norm(self._velocity)))
-            self._controller = controller
-            self._progress = float(path.project(self._position, 0.0, window_m=path.length)[0])
-            self._path_length = float(path.length)
-            self._regions = payload.get("regions")
-            self._regions_version += 1
-            self._replans += 1
-            self._swaps.append({"step": int(self._ticks),
-                                "p": self._position.round(4).tolist(),
-                                "s": round(self._progress, 4)})
+        if not result.success:
+            self._status = f"制动中 {result.reason}"
+        elif debug.transitioning:
+            self._status = f"换路过渡中，剩余 {debug.transition_steps - 1} 拍"
+        elif result.finished:
+            miss = float(np.linalg.norm(self._position - self._goal_m))
+            if miss > 0.5:
+                self._status = f"路径已走完，距目标 {miss:.2f} m"
+                self._maybe_auto_replan()
+            else:
+                self._status = "已到达目标"
+        elif self._status.startswith(("制动中", "换路过渡中")):
             self._status = "跟踪中"
-        self._record(start_m, goal_m, payload, adopted=True)
-        with self._lock:
-            self._auto_replans = 0
 
     def _maybe_auto_replan(self) -> None:
         """Ask for a fresh plan when the current one ran out short of the goal.
@@ -1013,30 +1113,7 @@ class LiveSession:
             started = time.perf_counter()
             try:
                 with self._lock:
-                    controller = self._controller
-                    if controller is not None:
-                        command = controller.step(self._position, self._velocity,
-                                                  self._progress, self._yaw)
-                        self._progress = float(command["s"])
-                        self._yaw = float(command["yaw"])
-                        self._velocity = self._velocity + (
-                            np.asarray(command["velocity"], dtype=np.float64)
-                            - self._velocity) * self.gain
-                        self._position = self._position + self.dt * self._velocity
-                        self._trail.append(self._position.round(4).tolist())
-                        self._prediction = controller.last_prediction()[:, ::2].T.round(4).tolist()
-                        self._contours.append(float(command["contour_error"]))
-                        self._ticks += 1
-                        miss = (None if self._goal_m is None else float(np.linalg.norm(
-                            self._position - self._goal_m)))
-                        if self._path_length - self._progress <= 0.05:
-                            if miss is not None and miss > 0.5:
-                                self._status = "路径已走完，距目标 %.2f m，重新规划" % miss
-                                self._maybe_auto_replan()
-                            else:
-                                self._status = "已到达目标"
-                        elif self._status not in ("规划中", "跟踪中"):
-                            self._status = "跟踪中"
+                    self._tick()
             except Exception as exc:
                 self._set_status("控制求解失败：%s" % exc)
                 self._stop.set()
@@ -1050,6 +1127,9 @@ class LiveSession:
             contours = np.asarray(self._contours if self._contours else [0.0])
             payload = {
                 "running": self.running(),
+                "stopping_for_update": self._stopping,
+                "transition_steps": self._transition_steps, "transition": self._transition,
+                "controller": "mpcc.MPCCController", "reason": self._reason,
                 "status": self._status,
                 "dt": self.dt,
                 "speed": self.speed,
@@ -1121,7 +1201,9 @@ class PanelHandler(BaseHTTPRequestHandler):
                 self._send(200, path.read_bytes(), content_type)
                 return
             if parsed.path == "/api/health":
-                self._json(200, {"ready": bool(self.core.ready),
+                self._json(200, {"ready": bool(self.core.ready), "controller": "mpcc.MPCCController",
+                                 "transition_enabled": ControllerConfig().transition_enabled,
+                                 "stop_retry_speed_tol": ControllerConfig().stop_retry_speed_tol,
                                  "device": self.core.device,
                                  "error": self.core.error,
                                  "switch_t": SWITCH_T,
