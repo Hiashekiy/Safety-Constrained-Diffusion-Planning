@@ -1,0 +1,43 @@
+[build-system]
+requires = ["setuptools>=64", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "iris-region"
+version = "1.1.0"
+description = "Convex safe-region generation for both Neural-IRIS algorithms: free_center and ray_center."
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Hiashekiy" }]
+keywords = ["convex-region", "safe-region", "motion-planning", "robotics", "neural-iris"]
+dependencies = [
+    "numpy>=1.24",
+    "torch>=2.4",
+    "torchvision>=0.19",
+    "scipy>=1.10",
+]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Operating System :: OS Independent",
+]
+
+[project.scripts]
+iris-region = "iris_region.cli:main"
+
+[tool.setuptools]
+packages = [
+    "iris_region",
+    "iris_region.common",
+    "iris_region.free_center",
+    "iris_region.ray_center",
+]
+
+[tool.setuptools.package-data]
+"*" = ["*.json"]
+"iris_region" = ["assets/**", "assets/*", "assets/models/*.pth", "assets/*.md"]

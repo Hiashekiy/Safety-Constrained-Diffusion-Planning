@@ -1,0 +1,63 @@
+{
+  "patch_size": 128,
+  "num_rays": 32,
+  "origin": [
+    64.0,
+    64.0
+  ],
+  "ray_margin_cells": 1.0,
+  "decode": "argmax",
+  "checkpoint": "models/ray_center.pth",
+  "accelerate": {
+    "batch_size": 256,
+    "ray_workers": 1,
+    "half_precision": false
+  },
+  "train": {
+    "epochs": 200,
+    "batch_size": 128,
+    "lr": 0.0003,
+    "weight_decay": 0.0001,
+    "grad_clip": 5.0,
+    "amp": true,
+    "seed": 0,
+    "save_every": 10,
+    "flip": true,
+    "split_dir": "data/iris-dataset/splits",
+    "cache_dir": "data/ray-cache",
+    "checkpoint": "models/ray_center.pth",
+    "last_checkpoint": "models/ray_center_last.pth",
+    "log_root": "logs/ray_center_train",
+    "eval_batch_size": 256,
+    "loss": {
+      "lambda_param": 10.0,
+      "lambda_iou": 5.0,
+      "lambda_coll": 5.0,
+      "lambda_ctr": 5.0,
+      "w_geo": 3.0,
+      "w_dir": 1.0,
+      "w_dist": 1.0,
+      "w_safe": 1.0,
+      "w_area": 0.02,
+      "d_max_cells": 6.0,
+      "d_margin_cells": 1.0,
+      "area_eps": 0.000001,
+      "mask_temperature": 10.0,
+      "ellipse_samples_radii": [
+        0.0,
+        0.6,
+        1.0
+      ],
+      "ellipse_samples_counts": [
+        1,
+        16,
+        32
+      ],
+      "scales": {
+        "dist": 4.6,
+        "safe": 0.0165,
+        "area": 0.138
+      }
+    }
+  }
+}
