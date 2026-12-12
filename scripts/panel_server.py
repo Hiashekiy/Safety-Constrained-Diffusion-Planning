@@ -29,7 +29,7 @@ GET /api/traj?mid=233&k=14
 
 POST /api/sample  body {"mid": int OR "random_map_seed": int,
                         "start_unit": [x, y], "goal_unit": [x, y],
-                        "seed": int|null, "model": "accelerated"|"standard"|"centroid_ddpm"|"centroid_distilled",
+                        "seed": int|null, "model": "centroid_distilled"|"centroid_ddpm",
                         "centre_rule": "centroid"|"chebyshev_guide",
                         "search_inflation": bool,   # 默认为 true
                         "alpha": float|null,        # 目标距离权重，缺省用服务端默认
@@ -113,18 +113,20 @@ from safety_diffusion.training import GaugeSampler
 from panel_random_map import obstacle_count, random_obstacle_map
 
 CHECKPOINT = ROOT / "third_party/dipper/models/model_logg_epoch_5_batch_71999.pth"
-DISTILLED_CHECKPOINT = ROOT / "outputs/constrained_low_noise_schedule_expanded/full_state.pt"
-CENTROID_DISTILLED_CHECKPOINT = ROOT / "outputs/distill_centroid_no_noise/run100/full_state.pt"
-CENTROID_DISTILLED_1400_CHECKPOINT = ROOT / "outputs/distill_centroid_guide2_constraint8/constrained/full_state.pt"
-SIDE_CHECKPOINT = ROOT / "outputs/gauge_train_160c_s0p1/gauge_side_branch.pt"
+"""Base DiPPeR weights; every preset starts from here."""
 CENTROID_CHECKPOINT = ROOT / "outputs/gauge_train_160c_centroid_s0p1/gauge_side_branch.pt"
-DEFAULT_MODEL = "accelerated"
+"""Centroid side branch: the full 20 + 80 model."""
+CENTROID_DISTILLED_CHECKPOINT = ROOT / "outputs/distill_centroid_no_noise/run100/full_state.pt"
+"""Centroid distillation, first run: the 2 + 8 accelerated model."""
+CENTROID_DISTILLED_1400_CHECKPOINT = (ROOT
+                                      / "outputs/distill_centroid_guide2_constraint8/constrained/full_state.pt")
+"""Centroid distillation, 1400-step run: the later 2 + 8 accelerated model."""
+DEFAULT_MODEL = "centroid_distilled"
 MODEL_PRESETS = {
-    "accelerated": ("加速版", 2, (79, 55, 32, 16, 8, 4, 2, 0)),
-    "standard": ("标准版", GUIDANCE_STEPS, tuple(range(NUM_TIMESTEPS - GUIDANCE_STEPS - 1, -1, -1))),
-    "centroid_ddpm": ("质心重训 · 约束不加噪", GUIDANCE_STEPS, tuple(range(NUM_TIMESTEPS - GUIDANCE_STEPS - 1, -1, -1))),
-    "centroid_distilled": ("质心蒸馏加速版", 2, (79, 55, 32, 16, 8, 4, 2, 0)),
-    "centroid_distilled_1400": ("质心蒸馏 · 1400 次", 2, (79, 55, 32, 16, 8, 4, 2, 0)),
+    "centroid_ddpm": ("质心完整版 20+80", GUIDANCE_STEPS,
+                      tuple(range(NUM_TIMESTEPS - GUIDANCE_STEPS - 1, -1, -1))),
+    "centroid_distilled": ("质心加速版 2+8", 2, (79, 55, 32, 16, 8, 4, 2, 0)),
+    "centroid_distilled_1400": ("质心加速版 2+8 · 1400 步", 2, (79, 55, 32, 16, 8, 4, 2, 0)),
 }
 DEFAULT_CENTRE_RULE = "centroid"
 DEFAULT_CLEARANCE_BETA = 0.0
@@ -296,16 +298,13 @@ class PanelCore:
         if model not in self.samplers:
             config = model_config(model)
             policy = GaugeDiPPERPolicy.from_checkpoint(CHECKPOINT, device=self.device)
-            if model in ("accelerated", "centroid_distilled", "centroid_distilled_1400"):
-                checkpoint = {"accelerated": DISTILLED_CHECKPOINT,
-                              "centroid_distilled": CENTROID_DISTILLED_CHECKPOINT,
+            if model in ("centroid_distilled", "centroid_distilled_1400"):
+                checkpoint = {"centroid_distilled": CENTROID_DISTILLED_CHECKPOINT,
                               "centroid_distilled_1400": CENTROID_DISTILLED_1400_CHECKPOINT}[model]
                 state = torch.load(checkpoint, map_location="cpu", weights_only=True)
                 policy.load_state_dict(state, strict=True)
-            elif model == "centroid_ddpm":
-                policy.load_side_branch(CENTROID_CHECKPOINT)
             else:
-                policy.load_side_branch(SIDE_CHECKPOINT)
+                policy.load_side_branch(CENTROID_CHECKPOINT)
             policy.to(self.device).eval()
             self.samplers[model] = GaugeSampler(
                 policy, alphas_cumprod=self._alphas, device=self.device,
