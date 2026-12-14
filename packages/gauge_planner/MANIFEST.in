@@ -1,2 +1,5 @@
 recursive-include gauge_planner/_vendor/third_party *.py
+recursive-include gauge_planner/panel/static *.html *.css *.js
 include README.md
+include FILES.md
+include sync_vendor.py

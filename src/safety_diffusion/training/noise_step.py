@@ -129,6 +129,60 @@ def build_gauge_step(gt: np.ndarray, A: np.ndarray, bias: np.ndarray, centre: np
     )
 
 
+@dataclass
+class GuidanceStep:
+    """Inputs and labels of one guidance-phase training step, all numpy and batched."""
+
+    sample: np.ndarray              # (B, 160, 2) X_t, unwarped unit box
+    timestep: np.ndarray            # (B,) diffusion timestep
+    target: np.ndarray              # (B, 160, 2) epsilon_t
+    polygon_gate: np.ndarray        # (B,) 0 for the whole guidance phase
+    diagnostics: Dict[str, Any] = field(default_factory=dict)
+
+
+def guidance_timesteps() -> np.ndarray:
+    """Timesteps whose reverse index is below GUIDANCE_STEPS, i.e. the untrained band."""
+    return np.arange(NUM_TIMESTEPS - GUIDANCE_STEPS, NUM_TIMESTEPS, dtype=np.int64)
+
+
+def build_guidance_step(gt: np.ndarray, timestep: np.ndarray, alphas_cumprod: np.ndarray,
+                        rng: Optional[np.random.Generator] = None) -> GuidanceStep:
+    """Plain DDPM step on the unwarped trajectory, the band the guidance phase runs.
+
+    The guidance phase calls the base network with `side=False` in physical
+    coordinates, so its label is the ordinary epsilon of X_t = sqrt(alpha_bar) X_0
+    + sqrt(1 - alpha_bar) eps with X_0 the GT trajectory in the unit box. There is
+    no Gauge map and no region input here, and the gate is zero throughout.
+    """
+    rng = rng or np.random.default_rng()
+    alphas_cumprod = np.asarray(alphas_cumprod, dtype=np.float64)
+    if len(alphas_cumprod) != NUM_TIMESTEPS:
+        raise ValueError(
+            f"the Gauge schedule is only defined for {NUM_TIMESTEPS} diffusion steps, "
+            f"got {len(alphas_cumprod)} alphas"
+        )
+    gt = np.asarray(gt, dtype=np.float64)
+    timestep = np.atleast_1d(np.asarray(timestep, dtype=np.int64))
+    batch = gt.shape[0]
+    if timestep.shape[0] == 1 and batch > 1:
+        timestep = np.repeat(timestep, batch)
+    reverse = (NUM_TIMESTEPS - 1) - timestep
+    constrained = reverse >= GUIDANCE_STEPS
+    if np.any(constrained):
+        raise ValueError(
+            "build_guidance_step only trains the guidance phase; timesteps "
+            f"{timestep[constrained].tolist()} belong to the constrained phase"
+        )
+    alpha = alphas_cumprod[timestep]
+    eps = rng.standard_normal(size=gt.shape)
+    x_t = np.sqrt(alpha)[:, None, None] * gt + np.sqrt(1.0 - alpha)[:, None, None] * eps
+    gate = np.zeros(batch, dtype=np.float64)
+    diagnostics = {"latent_abs_max": float(np.abs(x_t).max()),
+                   "sqrt_one_minus_alpha_mean": float(np.sqrt(1.0 - alpha).mean())}
+    return GuidanceStep(sample=x_t, timestep=timestep, target=eps, polygon_gate=gate,
+                        diagnostics=diagnostics)
+
+
 def noise_mse(prediction, target) -> "Any":
     """Mean squared error between predicted and true noise."""
     import torch

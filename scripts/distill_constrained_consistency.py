@@ -32,10 +32,11 @@ class RejectedScenario(RuntimeError):
     """Search, region construction, or endpoint inverse failed."""
 
 
-def make_sampler(policy, device, calls, timesteps=None):
+def make_sampler(policy, device, calls, timesteps=None, no_inject=False, constrained_noise=0.0):
     return GaugeSampler(policy, alphas_cumprod=diffusion_schedule()["alphas_cumprod"],
                         device=device, guidance_steps=2, constrained_steps=calls,
-                        constrained_timesteps=timesteps)
+                        constrained_timesteps=timesteps, side_branch=not no_inject,
+                        constrained_noise_scale=constrained_noise)
 
 
 def searched_regions(guide, blocked, adapter, inflation, clearance_beta=0.0):
@@ -85,13 +86,27 @@ def stack_regions(scenarios, device):
                                   (centres, torch.float64), (masks, torch.bool)))
 
 
-def student_rollout(sampler, obs, state, start, goal, regions):
-    """Differentiable deployment rollout, including endpoint pinning and t=0."""
+def student_rollout(sampler, obs, state, start, goal, regions, no_inject=False,
+                    model_noise=None):
+    """Differentiable deployment rollout, including endpoint pinning and t=0.
+
+    `no_inject` drops the polygon token, so the constrained steps run the same
+    base network as the guidance phase. `model_noise` optionally supplies one
+    torch draw per posterior-noise site, in the sampler's order, which lets the
+    rollout replay exactly the realisation a real `GaugeSampler.sample` draws.
+    """
     policy = sampler.policy
     A, bias, centre, mask = regions
-    features = policy.region_features(A.float(), bias.float(), centre.float(), mask)
+    features = None if no_inject else policy.region_features(
+        A.float(), bias.float(), centre.float(), mask)
     gate = torch.ones(state.shape[0], device=state.device)
     endpoints = state[:, 0], state[:, -1]
+    draws = iter(model_noise) if model_noise is not None else None
+
+    def next_noise(shape):
+        if draws is None:
+            return torch.randn(shape, device=state.device, dtype=state.dtype)
+        return next(draws)
 
     def decode(latent):
         return gauge_forward_torch(centre + LATENT_NOISE_SCALE * latent, centre,
@@ -103,8 +118,11 @@ def student_rollout(sampler, obs, state, start, goal, regions):
         state = pin_endpoints(state, *endpoints)
         x = decode(state)
         ts = torch.full((state.shape[0],), int(t), dtype=torch.long, device=state.device)
-        eps = policy(sample=x.float(), timestep=ts, obs_cond=obs, polygon_features=features,
-                     polygon_gate=gate).double()
+        if no_inject:
+            eps = policy(sample=x.float(), timestep=ts, obs_cond=obs, side=False).double()
+        else:
+            eps = policy(sample=x.float(), timestep=ts, obs_cond=obs, polygon_features=features,
+                         polygon_gate=gate).double()
         alpha = sampler.alphas_cumprod[t]
         clean = (state - np.sqrt(1.0 - alpha) * eps) / np.sqrt(alpha)
         clean_estimates.append(pin_endpoints(decode(clean), start, goal))
@@ -113,24 +131,43 @@ def student_rollout(sampler, obs, state, start, goal, regions):
         nxt = plan[pos + 1]
         alpha_next = sampler.alphas_cumprod[nxt]
         if nxt == t - 1:
-            # Deployment's consecutive-step posterior with constrained noise disabled.
+            # Deployment's consecutive-step posterior, with the deployment noise.
             beta = sampler.betas[t]
             state = (np.sqrt(alpha_next) * beta * clean +
                      np.sqrt(1.0 - beta) * (1.0 - alpha_next) * state) / (1.0 - alpha)
+            scale = sampler._constrained_scale(pos, len(plan))
+            if scale > 0.0:
+                variance = beta * (1.0 - alpha_next) / (1.0 - alpha)
+                state = state + scale * np.sqrt(variance) * next_noise(state.shape)
         else:
             state = np.sqrt(alpha_next) * clean + np.sqrt(1.0 - alpha_next) * eps
+            scale = sampler._constrained_scale(pos, len(plan))
+            if scale > 0.0:
+                state = state + scale * np.sqrt(max(0.0, 1.0 - alpha_next)) * next_noise(state.shape)
     raise RuntimeError("no constrained steps")
 
 
-def verify_deployment(sampler, sample, scenario, seed):
+def verify_deployment(sampler, sample, scenario, seed, noise_sequence=None):
+    """Check that the differentiable rollout reproduces `GaugeSampler.sample`.
+
+    A noise sequence drives the sampler's constrained draws, so the rollout must
+    replay the very same realisation. The guidance phase stays deterministic, and
+    the fixed region provider skips the search that built the regions.
+    """
     image, start, goal = tensors([sample], sampler.device)
     state, regions, _ = scenario
+    torch_noise = None
+    if noise_sequence is not None:
+        torch_noise = [torch.as_tensor(x, device=sampler.device, dtype=torch.float64)
+                       for x in noise_sequence]
     with torch.no_grad():
         obs = sampler.policy.encode_obs(image, start, goal)
         traj, _ = student_rollout(sampler, obs, torch.as_tensor(state, device=sampler.device),
-                                  start, goal, stack_regions([scenario], sampler.device))
+                                  start, goal, stack_regions([scenario], sampler.device),
+                                  no_inject=not sampler.side_branch, model_noise=torch_noise)
         ref = sampler.sample(image=image, start=start.cpu(), goal=goal.cpu(), seed=seed,
-                             region_provider=lambda *_: regions)["trajectory"]
+                             region_provider=lambda *_: regions,
+                             noise_sequence=noise_sequence)["trajectory"]
     err = float(np.max(np.abs(traj.cpu().numpy() - ref)))
     if not np.isfinite(err) or err > 2e-4:
         raise RuntimeError(f"student rollout differs from deployment: {err:.6g}")
@@ -161,10 +198,12 @@ def train(args):
     held_out = {p["map"] for p in json.loads(args.frozen_maps.read_text())}
     indices = [i for i, p in enumerate(cache.paths) if int(p.stem.split("_")[1]) not in held_out]
     teacher = make_sampler(build_policy(args.device, args.guide).requires_grad_(False),
-                           args.device, args.teacher_calls)
+                           args.device, args.teacher_calls, no_inject=args.no_inject,
+                           constrained_noise=args.constrained_noise)
     student = make_sampler(build_policy(
         args.device, args.student_init or args.guide).requires_grad_(False),
-        args.device, args.student_calls, args.student_timesteps)
+        args.device, args.student_calls, args.student_timesteps, no_inject=args.no_inject,
+        constrained_noise=args.constrained_noise)
     if args.student_init is not None:
         base = student.policy.base.state_dict()
         if any(not torch.equal(base[k], v) for k, v in teacher.policy.base.state_dict().items()):
@@ -176,7 +215,10 @@ def train(args):
         raise ValueError(f"not enough remaining candidates for the requested updates: {remaining}")
     # Keep the dataset order and per-case seed stream identical across stages.
     rng.integers(2**32, size=args.skip_candidates)
-    side = [*student.policy.polygon_encoder.parameters(), *student.policy.film.parameters()]
+    if args.no_inject:
+        side = [*student.policy.base.parameters()]
+    else:
+        side = [*student.policy.polygon_encoder.parameters(), *student.policy.film.parameters()]
     for parameter in side:
         parameter.requires_grad_(True)
     optimizer = torch.optim.AdamW(side, lr=args.lr, weight_decay=1e-6)
@@ -204,7 +246,13 @@ def train(args):
                 reject[str(exc)] += 1
                 continue
             if not checked:
-                verify_deployment(student, sample, scenario, seed)
+                noise_sequence = None
+                if args.constrained_noise > 0.0:
+                    shape = np.asarray(scenario[0]).shape
+                    noise_rng = np.random.default_rng(seed)
+                    noise_sequence = [noise_rng.standard_normal(shape)
+                                      for _ in range(len(student.timesteps[2:]))]
+                verify_deployment(student, sample, scenario, seed, noise_sequence)
                 checked = True
             batch.append((sample, scenario))
             if len(batch) == args.batch_size:
@@ -217,6 +265,7 @@ def train(args):
         return {"teacher_calls": args.teacher_calls, "student_calls": args.student_calls,
                 "student_timesteps": student.timesteps[2:], "rejected": dict(reject),
                 "seed": args.seed, "batch_size": args.batch_size, "lr": args.lr,
+                "no_inject": args.no_inject, "constrained_noise": args.constrained_noise,
                 "local_smoothness_weight": args.local_smoothness_weight,
                 "student_init": str(args.student_init) if args.student_init else None,
                 "full_pass": args.full_pass, "eligible_candidates": len(indices),
@@ -231,7 +280,8 @@ def train(args):
         with torch.no_grad():
             obs = student.policy.encode_obs(image, start, goal)
         traj, intermediate = student_rollout(student, obs, state, start, goal,
-                                            stack_regions(scenarios, args.device))
+                                            stack_regions(scenarios, args.device),
+                                            no_inject=args.no_inject)
         clean = F.smooth_l1_loss(traj, target, beta=.02)
         consistency = F.smooth_l1_loss(torch.stack(intermediate), target.expand(
             len(intermediate), *target.shape), beta=.02)
@@ -304,16 +354,21 @@ def local_metrics(traj):
 
 def evaluate(args):
     initial = build_policy(args.device, args.guide)
-    teacher = make_sampler(initial, args.device, args.teacher_calls)
+    teacher = make_sampler(initial, args.device, args.teacher_calls, no_inject=args.no_inject,
+                           constrained_noise=args.constrained_noise)
     baseline = initial if args.student_init is None else build_policy(args.device, args.student_init)
-    before = make_sampler(baseline, args.device, args.student_calls, args.student_timesteps)
+    before = make_sampler(baseline, args.device, args.student_calls, args.student_timesteps,
+                          no_inject=args.no_inject, constrained_noise=args.constrained_noise)
     after = make_sampler(build_policy(args.device, args.checkpoint), args.device,
-                         args.student_calls, args.student_timesteps)
+                         args.student_calls, args.student_timesteps,
+                         no_inject=args.no_inject, constrained_noise=args.constrained_noise)
     comparisons = {"before": before, "after": after}
     if args.reference_checkpoint is not None:
         reference = (baseline if args.reference_checkpoint == args.student_init
                      else build_policy(args.device, args.reference_checkpoint))
-        comparisons["reference"] = make_sampler(reference, args.device, args.reference_calls)
+        comparisons["reference"] = make_sampler(reference, args.device, args.reference_calls,
+                                                no_inject=args.no_inject,
+                                                constrained_noise=args.constrained_noise)
     dataset = MazeDataset()
     adapter = make_iris_adapter(device="cpu")
     rows = []
@@ -351,6 +406,7 @@ def evaluate(args):
                   calls={"teacher": args.teacher_calls, "before": args.student_calls,
                          "after": args.student_calls,
                          **({"reference": args.reference_calls} if "reference" in comparisons else {})},
+                  no_inject=args.no_inject, constrained_noise=args.constrained_noise,
                   student_timesteps=after.timesteps[2:], summary=summary, rows=rows)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(report, indent=2), encoding="utf-8")
@@ -394,6 +450,10 @@ def main():
         command.add_argument("--frozen-maps", type=Path, default=FROZEN)
         command.add_argument("--inflation", type=int, default=3)
         command.add_argument("--out", type=Path, required=True)
+        command.add_argument("--no-inject", action="store_true",
+                             help="run and train/evaluate the no-inject policy (gate 0, base only)")
+        command.add_argument("--constrained-noise", type=float, default=0.0,
+                             help="per-step posterior noise scale used by teacher and student")
     args = parser.parse_args()
     if args.command == "train":
         if (args.batch_size < 1 or (args.steps is not None and args.steps < 1)

@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import json
 import math
+import shutil
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
@@ -44,7 +45,8 @@ from ..gauge.schedule import (CONSTRAINED_LAMBDA, LATENT_NOISE_SCALE, NUM_TIMEST
 from ..geometry.regions import RegionValidityError
 from ..models.gauge_policy import GaugeDiPPERPolicy
 from ..sampling.neural_iris_adapter import NeuralIRISError
-from .noise_step import build_gauge_step, noise_mse, trajectory_smoothness
+from .noise_step import (build_gauge_step, build_guidance_step, guidance_timesteps,
+                        noise_mse, trajectory_smoothness)
 
 
 @dataclass
@@ -69,6 +71,9 @@ class TrainConfig:
     smooth_mu: float = 0.0
     off_label_prob: float = 0.0
     off_label_min_timestep: int = 40
+    train_scope: str = "side"
+    injection: bool = True
+    high_band_prob: float = 0.5
 
 
 def collate_samples(samples: Sequence[GaugePolygonSample]) -> Dict[str, np.ndarray]:
@@ -128,25 +133,63 @@ def train_step(policy: GaugeDiPPERPolicy, optimizer: torch.optim.Optimizer,
                alphas_cumprod: np.ndarray, rng: np.random.Generator,
                timestep: Optional[np.ndarray] = None, device: str = "cpu",
                smooth_mu: float = 0.0, off_label_prob: float = 0.0,
-               off_label_min_timestep: int = 40) -> Dict[str, Any]:
-    """One optimiser step on the latent noise MSE of the constrained phase.
+               off_label_min_timestep: int = 40, injection: bool = True,
+               band: str = "constrained") -> Dict[str, Any]:
+    """One optimiser step on the latent noise MSE of one phase of the reverse loop.
 
-    A timestep that is not supplied is drawn from the constrained phase only:
-    the guidance steps run the frozen base network alone and carry no gradient.
+    `band="constrained"` trains the fixed-constraint Gauge objective on reverse
+    indices at or above GUIDANCE_STEPS. `band="guidance"` trains the plain DDPM
+    objective on the unwarped trajectory for the indices below it, which is what
+    the guidance phase actually runs at sampling time. A timestep that is not
+    supplied is drawn from the band being trained.
     """
     gt = np.asarray(batch["gt"], dtype=np.float64)
     size = gt.shape[0]
     if timestep is None:
-        timestep = rng.choice(constrained_timesteps(), size=size)
-    step = build_gauge_step(gt, batch["A"], batch["bias"], batch["centre"], batch["mask"],
-                            timestep, alphas_cumprod, rng=rng, strict=True,
-                            off_label_prob=off_label_prob,
-                            off_label_min_timestep=off_label_min_timestep)
+        timesteps = guidance_timesteps() if band == "guidance" else constrained_timesteps()
+        timestep = rng.choice(timesteps, size=size)
+    if band == "guidance":
+        step = build_guidance_step(gt, timestep, alphas_cumprod, rng=rng)
+    else:
+        step = build_gauge_step(gt, batch["A"], batch["bias"], batch["centre"], batch["mask"],
+                                timestep, alphas_cumprod, rng=rng, strict=True,
+                                off_label_prob=off_label_prob,
+                                off_label_min_timestep=off_label_min_timestep)
 
     image = _as_tensor(batch["occupancy"], device).permute(0, 3, 1, 2)
     start = _as_tensor(batch["start"], device)
     goal = _as_tensor(batch["goal"], device)
     obs_cond = policy.encode_obs(image, start, goal)
+
+    if band == "guidance":
+        prediction = policy(
+            sample=_as_tensor(step.sample, device),
+            timestep=_as_tensor(step.timestep, device, dtype=torch.long),
+            obs_cond=obs_cond,
+            polygon_gate=_as_tensor(step.polygon_gate, device),
+            side=False,
+        )
+        # The pretrained network predicts epsilon almost exactly in this band
+        # (eps-MSE ~6e-5), because at t >= 80 the input is ~95% noise. The
+        # epsilon objective is therefore a sharp health probe: it reads ~6e-5 while
+        # the band is intact and ~1.5 once fine-tuning on the constrained band has
+        # destroyed it. Clean-space errors are unusable here, they are amplified by
+        # 1 / alpha (up to 1000x) and diverge for every checkpoint.
+        noise_loss = noise_mse(prediction, _as_tensor(step.target, device))
+        optimizer.zero_grad(set_to_none=True)
+        noise_loss.backward()
+        grads = [parameter.grad.detach() for parameter in policy.parameters()
+                 if parameter.grad is not None]
+        grad_norm = float(torch.sqrt(sum((g ** 2).sum() for g in grads))) if grads else 0.0
+        learning_rate = float(optimizer.param_groups[0]["lr"])
+        optimizer.step()
+        return {"loss": float(noise_loss.detach().cpu()),
+                "noise_loss": float(noise_loss.detach().cpu()),
+                "smooth_penalty": None,
+                "grad_norm": grad_norm,
+                "learning_rate": learning_rate,
+                "band": band,
+                "timestep": step.timestep.tolist(), "diagnostics": step.diagnostics}
 
     prediction = policy(
         sample=_as_tensor(step.sample, device),
@@ -157,6 +200,7 @@ def train_step(policy: GaugeDiPPERPolicy, optimizer: torch.optim.Optimizer,
         region_centre=_as_tensor(batch["centre"], device),
         region_mask=_as_tensor(batch["mask"], device, dtype=torch.bool),
         polygon_gate=_as_tensor(step.polygon_gate, device),
+        side=bool(injection),
     )
     noise_loss = noise_mse(prediction, _as_tensor(step.target, device))
     smooth = None
@@ -174,7 +218,7 @@ def train_step(policy: GaugeDiPPERPolicy, optimizer: torch.optim.Optimizer,
     loss = noise_loss if smooth is None else noise_loss + float(smooth_mu) * smooth
     optimizer.zero_grad(set_to_none=True)
     loss.backward()
-    grads = [parameter.grad.detach() for parameter in policy.trainable_parameters()
+    grads = [parameter.grad.detach() for parameter in policy.parameters()
              if parameter.grad is not None]
     grad_norm = float(torch.sqrt(sum((g ** 2).sum() for g in grads))) if grads else 0.0
     learning_rate = float(optimizer.param_groups[0]["lr"])
@@ -184,6 +228,7 @@ def train_step(policy: GaugeDiPPERPolicy, optimizer: torch.optim.Optimizer,
             "smooth_penalty": None if smooth is None else float(smooth.detach().cpu()),
             "grad_norm": grad_norm,
             "learning_rate": learning_rate,
+            "band": band,
             "timestep": step.timestep.tolist(), "diagnostics": step.diagnostics}
 
 
@@ -291,9 +336,33 @@ def train(config: TrainConfig, dataset=None, adapter=None,
 
     policy = GaugeDiPPERPolicy.from_checkpoint(config.checkpoint, device=device)
     policy.to(device)
-    policy.freeze_base()
+    if config.train_scope not in ("side", "base", "full"):
+        raise ValueError(
+            f"train_scope must be 'side', 'base' or 'full', got {config.train_scope!r}")
+    if config.train_scope != "full" and float(config.high_band_prob) > 0.0:
+        raise ValueError("high_band_prob > 0 needs train_scope='full': the guidance band "
+                         "only reaches the base network, so 'side' would train nothing there")
+    if config.train_scope == "base":
+        # Ablation arm: no polygon token is injected, so the side branch would get
+        # exactly zero gradient. The frozen base is released and trained on its own.
+        if config.injection:
+            raise ValueError("train_scope='base' requires injection=False")
+        trainable = list(policy.base.parameters())
+    elif config.train_scope == "full":
+        # the whole reverse loop: the base sees the unwarped guidance band and the
+        # Gauge-mapped constrained band, the side branch only the constrained band
+        # Ablation arm 'full without injection': the base still sees both bands, but with
+        # gate 0 the side branch receives exactly zero gradient, so only the base is trainable.
+        trainable = list(policy.base.parameters())
+        if config.injection:
+            trainable += list(policy.trainable_parameters())
+    else:
+        if not config.injection:
+            raise ValueError("train_scope='side' requires injection=True; without the token "
+                             "the side branch receives no gradient")
+        policy.freeze_base()
+        trainable = list(policy.trainable_parameters())
     policy.train()
-    trainable = list(policy.trainable_parameters())
     optimizer = build_optimizer(trainable, config.learning_rate, config.weight_decay)
     alphas_cumprod = diffusion_schedule(NUM_TIMESTEPS)["alphas_cumprod"]
     base_before = _fingerprint(policy.base)
@@ -309,7 +378,9 @@ def train(config: TrainConfig, dataset=None, adapter=None,
     output_dir = Path(config.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     side_path = output_dir / "gauge_side_branch.pt"
+    full_path = output_dir / "full_state.pt"
     history: List[Dict[str, Any]] = []
+    band_stats = {name: {"steps": 0, "loss_sum": 0.0} for name in ("guidance", "constrained")}
     step_index = 0
     epoch = 0
 
@@ -332,6 +403,11 @@ def train(config: TrainConfig, dataset=None, adapter=None,
             "smooth_mu": float(config.smooth_mu),
             "off_label_prob": float(config.off_label_prob),
             "off_label_min_timestep": int(config.off_label_min_timestep),
+            "high_band_prob": float(config.high_band_prob),
+            "band_stats": {name: {"steps": value["steps"],
+                                  "mean_loss": (value["loss_sum"] / value["steps"]
+                                                if value["steps"] else None)}
+                           for name, value in band_stats.items()},
             "cache_dir": None if config.cache_dir is None else str(config.cache_dir),
             "epochs_requested": None if config.epochs is None else int(config.epochs),
             "samples": usable_count,
@@ -346,12 +422,20 @@ def train(config: TrainConfig, dataset=None, adapter=None,
             "complete": complete,
             "rejected": rejected,
             "steps": history,
-            "frozen_base": True,
+            "train_scope": config.train_scope,
+            "injection": bool(config.injection),
+            "frozen_base": config.train_scope == "side",
+            "trained_modules": ((["base", "side"] if config.injection else ["base"])
+                                if config.train_scope == "full" else [config.train_scope]),
             "base_fingerprint_before": base_before,
             "base_fingerprint_after": base_after,
             "base_unchanged": base_before == base_after,
+            "trained_param_delta_l2": _side_delta(trainable, side_before),
             "side_param_delta_l2": _side_delta(trainable, side_before),
-            "side_branch": str(side_path),
+            "side_branch": (str(side_path)
+                            if config.train_scope in ("side", "full") else None),
+            "full_state": (str(full_path)
+                           if config.train_scope in ("base", "full") else None),
             "device": device,
             "cuda_peak_memory_mb": (round(torch.cuda.max_memory_allocated() / (1024 ** 2), 1)
                                     if str(device).startswith("cuda") else None),
@@ -359,7 +443,23 @@ def train(config: TrainConfig, dataset=None, adapter=None,
         }
 
     def save(complete: bool) -> None:
-        policy.save_side_branch(side_path)
+        if config.train_scope in ("base", "full"):
+            if config.train_scope == "full":
+                policy.save_side_branch(side_path)
+            # the whole policy is written: eval loads it with --full-state, and the
+            # side branch it carries is the untouched zero-initialised one
+            torch.save({"state_dict": {name: tensor.detach().cpu()
+                                       for name, tensor in policy.state_dict().items()},
+                        "latent_noise_scale": LATENT_NOISE_SCALE,
+                        "train_scope": config.train_scope,
+                        "injection": bool(config.injection)},
+                       str(full_path))
+            if config.epochs and epoch and epoch % 5 == 0:
+                # behaviour guardrail: the plain DiPPeR loop must still denoise, so
+                # keep a copy every five epochs to check that offline
+                shutil.copyfile(full_path, output_dir / f"full_state_ep{epoch:02d}.pt")
+        else:
+            policy.save_side_branch(side_path)
         (output_dir / "train_summary.json").write_text(
             json.dumps(snapshot(complete), indent=2, default=str), encoding="utf-8")
 
@@ -379,10 +479,17 @@ def train(config: TrainConfig, dataset=None, adapter=None,
             if step_index >= total_steps:
                 break
             batch = collate_samples([source[int(i)] for i in chosen])
+            band = ("guidance"
+                    if (float(config.high_band_prob) > 0.0
+                        and rng.random() < float(config.high_band_prob))
+                    else "constrained")
             stats = train_step(policy, optimizer, batch, alphas_cumprod, rng, device=device,
                                smooth_mu=float(config.smooth_mu),
                                off_label_prob=float(config.off_label_prob),
-                               off_label_min_timestep=int(config.off_label_min_timestep))
+                               off_label_min_timestep=int(config.off_label_min_timestep),
+                               injection=bool(config.injection), band=band)
+            band_stats[band]["steps"] += 1
+            band_stats[band]["loss_sum"] += float(stats["loss"])
             scheduler.step()
             stats["step"] = step_index
             stats["epoch"] = epoch
@@ -391,11 +498,20 @@ def train(config: TrainConfig, dataset=None, adapter=None,
             step_index += 1
             if config.log_every and step_index % int(config.log_every) == 0:
                 recent = history[-int(config.log_every):]
-                print("  epoch %3d  step %6d/%d  loss %.6f (mean %.6f)  grad %.6f"
+                by_band = " ".join(
+                    "%s %.4f" % (name, float(np.mean([s["loss"] for s in recent
+                                                      if s.get("band") == name])))
+                    for name in ("guidance", "constrained")
+                    if any(s.get("band") == name for s in recent))
+                print("  epoch %3d  step %6d/%d  loss %.6f (mean %.6f)  grad %.6f  %s"
                       % (epoch, step_index, total_steps, stats["loss"],
-                         float(np.mean([s["loss"] for s in recent])), stats["grad_norm"]),
+                         float(np.mean([s["loss"] for s in recent])), stats["grad_norm"],
+                         by_band),
                       flush=True)
-                save(complete=False)
+                if config.train_scope != "base":
+                    # a full-state checkpoint is ~340 MB: the base arm saves once per
+                    # epoch, not every log interval, or the run writes hundreds of GB
+                    save(complete=False)
         if config.epochs:
             epoch += 1
             save(complete=False)

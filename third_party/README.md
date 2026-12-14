@@ -25,6 +25,18 @@
 
 删除的部分（原仓库仍有）：`demo/` 19.8 MB（历史评测图与结果 JSON）、`bench/` 1.3 MB（benchmark 输出）、`diagnostics_out/`、`.scratch/`（空目录）、`data/traj_map_pairing.csv`（与本工程 `data/traj_map_pairing.csv` 重复，只留一份）。
 
+## gcopter（参考实现，104 KB）
+
+ZJU-FAST-Lab/GCOPTER 的官方 FIRI 实现，仅作移植依据保留，**不被任何 Python 代码导入**。提交 `e0444f6d47b84f972ced91746b05feb36ce1fd4f`（2023-06-06），MIT 许可，副本见 `third_party/gcopter/LICENSE`。
+
+| 保留 | 内容 |
+|---|---|
+| `include/gcopter/firi.hpp` | 三维快速迭代区域膨胀：分离平面贪心加点、端点修补两支、每轮调用 MVIE |
+| `include/gcopter/lbfgs.hpp` | L-BFGS 两循环递归与 bracketing 线搜索 |
+| `include/gcopter/sdlp.hpp` | Seidel 随机固定维线性规划（未被移植，本工程改用 SciPy HiGHS） |
+
+`src/safety_diffusion/corridor/` 是该算法的二维重写。与官方的差异（多点种子的分离平面、返回多面体、Armijo 线搜索、HiGHS 代替 SDLP）记录在 `docs/二维FIRI安全走廊实现报告.md` 第 3 节。
+
 ## 使用方式
 
 ```python

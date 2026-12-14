@@ -142,10 +142,21 @@ class GaugeSampler:
                  guidance_steps: Optional[int] = None,
                  use_cuda_graph: bool = False,
                  graph_min_steps: int = 40,
-                 constrained_timesteps: Optional[Sequence[int]] = None):
+                 constrained_timesteps: Optional[Sequence[int]] = None,
+                 side_branch: bool = True,
+                 switch_noise_scale: float = 1.0,
+                 constrained_noise_schedule: str = "constant"):
         if float(constrained_noise_scale) < 0.0:
             raise ValueError(
                 f"constrained_noise_scale must be non-negative, got {constrained_noise_scale}"
+            )
+        if float(switch_noise_scale) < 0.0:
+            raise ValueError(
+                f"switch_noise_scale must be non-negative, got {switch_noise_scale}"
+            )
+        if constrained_noise_schedule not in ("constant", "ramp_up", "ramp_down"):
+            raise ValueError(
+                f"unknown constrained_noise_schedule: {constrained_noise_schedule!r}"
             )
         if on_inverse_failure not in ("raise", "mark"):
             raise ValueError(f"unknown on_inverse_failure policy: {on_inverse_failure!r}")
@@ -160,6 +171,19 @@ class GaugeSampler:
         self.clip_latent = clip_latent
         self.on_inverse_failure = on_inverse_failure
         self.constrained_noise_scale = float(constrained_noise_scale)
+        # Ablation switch: 0 removes the re-noising draw that carries the clean
+        # estimate into the constrained phase, leaving only the schedule-scaled
+        # mean; 1 keeps the original behaviour.
+        self.switch_noise_scale = float(switch_noise_scale)
+        # Ablation knob: how the constrained-phase posterior noise is spread over
+        # its steps. "constant" applies constrained_noise_scale everywhere,
+        # "ramp_up" grows it linearly from 0 to the scale, "ramp_down" tapers it.
+        self.constrained_noise_schedule = str(constrained_noise_schedule)
+        # Ablation switch: with side_branch=False the constrained phase still runs
+        # inside the Gauge maps (forward map, latent units, endpoints, decode) but
+        # the polygon token never reaches the network, i.e. the gate stays 0 as in
+        # the guidance phase.
+        self.side_branch = bool(side_branch)
         self._polygon_features: Optional[torch.Tensor] = None
         self.use_cuda_graph = bool(use_cuda_graph)
         self.graph_min_steps = int(graph_min_steps)
@@ -365,15 +389,30 @@ class GaugeSampler:
         x0 = self._x0_from_eps(latent, eps, t, clip=clip)
         return np.sqrt(alpha_next) * x0 + np.sqrt(1.0 - alpha_next) * eps
 
+    def _constrained_scale(self, index: int, total: int) -> float:
+        """Noise scale for the index-th constrained step of a phase of length total."""
+        base = self.constrained_noise_scale
+        if base <= 0.0 or total <= 0:
+            return 0.0
+        if self.constrained_noise_schedule == "ramp_up":
+            return base * float(index + 1) / float(total)
+        if self.constrained_noise_schedule == "ramp_down":
+            return base * float(total - index) / float(total)
+        return base
+
     def _ddpm_step(self, latent: np.ndarray, eps: np.ndarray, t: int,
                    rng: np.random.Generator,
                    clip_x0: Optional[float] = None,
-                   noise_scale: float = 1.0) -> np.ndarray:
+                   noise_scale: float = 1.0,
+                   noise: Optional[np.ndarray] = None) -> np.ndarray:
         """One DDPM posterior step: z_{t-1} from z_t and the predicted noise.
 
         At `t = 0` the posterior has no variance and the step returns the clean
         latent estimate itself. `clip_x0` reproduces the original DiPPeR
         `clip_sample`; the constrained phase leaves it unset.
+
+        `noise` replaces the internal draw, so a caller can replay an exact
+        realisation (used to check a differentiable rollout against this one).
         """
         beta = float(self.betas[int(t)])
         alpha_t = 1.0 - beta
@@ -384,7 +423,8 @@ class GaugeSampler:
         variance = beta * (1.0 - alpha_bar_prev) / (1.0 - alpha_bar)
         if t == 0 or variance <= 0.0 or noise_scale <= 0.0:
             return mean
-        return mean + noise_scale * np.sqrt(variance) * rng.standard_normal(size=latent.shape)
+        draw = rng.standard_normal(size=latent.shape) if noise is None else noise
+        return mean + noise_scale * np.sqrt(variance) * draw
 
     @staticmethod
     def _clamp_physical(array: np.ndarray, start: np.ndarray, goal: np.ndarray) -> np.ndarray:
@@ -452,18 +492,42 @@ class GaugeSampler:
                seed: Optional[int] = None,
                length: int = TRAJECTORY_LENGTH,
                mode: str = "gauge",
-               record_steps: bool = False) -> Dict[str, Any]:
+               record_steps: bool = False,
+               regions_fixed: Optional[Tuple[np.ndarray, ...]] = None,
+               start_from: Optional[int] = None,
+               noise_sequence: Optional[Sequence[np.ndarray]] = None) -> Dict[str, Any]:
         """Return the final trajectory, the guide trajectory, the regions and a log.
 
         `start` and `goal` are the physical endpoints in the unit box and are
         required: they are enforced exactly in the returned trajectory.
+
+        With `side_branch=False` the constrained steps still run inside the Gauge
+        maps but the polygon token is never injected, so the gate stays at 0.
+
+        `regions_fixed` supplies the region sequence up front, as the
+        `(A, bias, centre, mask)` tuple the provider would have returned, and
+        `start_from` then starts the reverse loop at that timestep from Gaussian
+        noise. Together they skip the region-free guidance phase and ask a single
+        question: can this policy denoise inside a region sequence it was handed,
+        when nobody had to build that sequence first?
+
+        `noise_sequence` supplies one standard-normal draw per constrained step
+        that would otherwise sample from `rng`, in the same order, so a caller
+        can drive this sampler and a differentiable rollout from one realisation.
         """
         if mode not in SAMPLING_MODES:
             raise ValueError(f"unknown sampling mode {mode!r}; expected one of {SAMPLING_MODES}")
-        if mode == "gauge" and region_provider is None:
+        if mode == "gauge" and region_provider is None and regions_fixed is None:
             raise ValueError(
                 "mode='gauge' needs a region_provider; use mode='baseline' for the plain "
                 "DiPPeR loop without Gauge maps or Polygon-FiLM"
+            )
+        if region_provider is not None and regions_fixed is not None:
+            raise ValueError("give region_provider or regions_fixed, not both")
+        if start_from is not None and regions_fixed is None:
+            raise ValueError(
+                "start_from needs regions_fixed: with no guidance phase there is nothing to "
+                "build the regions from"
             )
         if mode == "baseline" and region_provider is not None:
             raise ValueError("mode='baseline' must not receive a region_provider")
@@ -502,8 +566,36 @@ class GaugeSampler:
         failed = np.zeros(batch, dtype=bool)
         endpoint_latents: Optional[Tuple[np.ndarray, np.ndarray]] = None
         switch_t = self.num_timesteps - GUIDANCE_STEPS
+        noise_draws = iter(noise_sequence) if noise_sequence is not None else None
 
-        plan = self.timesteps
+        def next_noise(shape: Tuple[int, ...]) -> Optional[np.ndarray]:
+            if noise_draws is None:
+                return None
+            try:
+                draw = np.asarray(next(noise_draws), dtype=np.float64)
+            except StopIteration as exc:
+                raise RuntimeError(
+                    "noise_sequence ran out before the constrained phase finished"
+                ) from exc
+            if draw.shape != shape:
+                raise ValueError(f"noise_sequence entry has shape {draw.shape}, expected {shape}")
+            return draw
+
+        plan = self.timesteps if start_from is None \
+            else [t for t in self.timesteps if t <= int(start_from)]
+        if not plan:
+            raise ValueError(f"start_from={start_from} leaves no timesteps to run")
+        if regions_fixed is not None:
+            regions_np = tuple(np.asarray(r, dtype=np.float64) for r in regions_fixed)
+            regions_t = tuple(torch.as_tensor(r, dtype=torch.float32, device=self.device)
+                              for r in regions_np)
+            endpoint_latents = self._prepare_endpoints(
+                log, plan[0], (self.num_timesteps - 1) - plan[0],
+                start_np, goal_np, regions_np, failed)
+            if record_steps:
+                x0_hat = self._clamp_physical(z.copy(), start_np, goal_np)
+        constrained_total = sum(1 for t in plan if t < switch_t)
+        constrained_index = 0
         for position, t in enumerate(plan):
             t_next = plan[position + 1] if position + 1 < len(plan) else None
             skips = t_next is not None and t_next != t - 1
@@ -554,8 +646,11 @@ class GaugeSampler:
                     centre_switch = regions_np[2]
                     u0_switch = (x0_hat - centre_switch) / LATENT_NOISE_SCALE
                     alpha_next = self._alpha(t_next if t_next is not None else max(t - 1, 0))
-                    z = (np.sqrt(alpha_next) * u0_switch
-                         + np.sqrt(1.0 - alpha_next) * rng.standard_normal(u0_switch.shape))
+                    switch_noise = 0.0
+                    if self.switch_noise_scale > 0.0:
+                        switch_noise = (self.switch_noise_scale * np.sqrt(1.0 - alpha_next)
+                                        * rng.standard_normal(u0_switch.shape))
+                    z = np.sqrt(alpha_next) * u0_switch + switch_noise
                     endpoint_latents = (
                         (endpoint_latents[0] - centre_switch[:, 0]) / LATENT_NOISE_SCALE,
                         (endpoint_latents[1] - centre_switch[:, -1]) / LATENT_NOISE_SCALE,
@@ -578,7 +673,9 @@ class GaugeSampler:
             # advanced by the DDPM posterior, in region-relative units
             x_t = forward_map(centre + LATENT_NOISE_SCALE * z, centre, A, bias,
                               CONSTRAINED_LAMBDA, mask)
-            eps = self._policy_noise(self._tensor(x_t), t, obs_cond, regions_t, 1.0, side=True)
+            gate_value = 1.0 if self.side_branch else 0.0
+            eps = self._policy_noise(self._tensor(x_t), t, obs_cond, regions_t, gate_value,
+                                     side=self.side_branch)
             eps_np = eps.cpu().numpy().astype(np.float64)
             if record_steps:
                 # the clean estimate is decoded only for the record; it never feeds
@@ -586,21 +683,33 @@ class GaugeSampler:
                 trajectory_steps.append({
                     "t": int(t), "n": int(n), "stage": "gauge",
                     **({"initial_latent": z.copy()} if t == switch_t - 1 else {}),
-                    "lambda": float(CONSTRAINED_LAMBDA), "gate": 1.0,
+                    "lambda": float(CONSTRAINED_LAMBDA), "gate": gate_value,
                     "x_t": x_t.copy(),
                     "x0_hat": self._clamp_physical(
                         forward_map(centre + LATENT_NOISE_SCALE * self._x0_from_eps(z, eps_np, t),
                                     centre, A, bias, CONSTRAINED_LAMBDA, mask),
                         start_np, goal_np),
                 })
-            entry.update({"stage": "gauge", "lambda": float(CONSTRAINED_LAMBDA), "gate": 1.0})
+            entry.update({"stage": "gauge", "lambda": float(CONSTRAINED_LAMBDA),
+                          "gate": gate_value})
             if skips:
                 # the plan jumped over timesteps, so the posterior has no
-                # meaning here; the deterministic DDIM update does
+                # meaning here; the deterministic DDIM update does, and the
+                # optional constrained-phase noise is added at the level of the
+                # timestep the update lands on
                 z = self._ddim_step(z, eps_np, t, t_next)
+                skip_scale = self._constrained_scale(constrained_index, constrained_total)
+                if skip_scale > 0.0:
+                    alpha_next = self._alpha(t_next) if t_next is not None else 1.0
+                    draw = next_noise(z.shape)
+                    if draw is None:
+                        draw = rng.standard_normal(z.shape)
+                    z = z + skip_scale * np.sqrt(max(0.0, 1.0 - alpha_next)) * draw
             else:
-                z = self._ddpm_step(z, eps_np, t, rng,
-                                    noise_scale=self.constrained_noise_scale)
+                noise_scale = self._constrained_scale(constrained_index, constrained_total)
+                draw = next_noise(z.shape) if t > 0 and noise_scale > 0.0 else None
+                z = self._ddpm_step(z, eps_np, t, rng, noise_scale=noise_scale, noise=draw)
+            constrained_index += 1
             log.record(entry)
 
         # final decode: the clean latent is mapped into the regions exactly once

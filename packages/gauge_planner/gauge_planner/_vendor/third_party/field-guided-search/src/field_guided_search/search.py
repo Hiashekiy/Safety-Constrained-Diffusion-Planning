@@ -170,12 +170,19 @@ def _best_first(grid: Grid, start, goal, priority, cutoff: int = 0,
 # --------------------------------------------------------------------------- #
 # public searches
 # --------------------------------------------------------------------------- #
-def astar(grid: Grid, start, goal, cutoff: int = 0) -> dict:
-    """A* with the Manhattan heuristic; this is the only optimality-claiming search."""
+def astar(grid: Grid, start, goal, cutoff: int = 0, *,
+          cell_penalty: np.ndarray | None = None, preprocess_ms: float = 0.0) -> dict:
+    """A* on unit edges plus the mean of their nonnegative endpoint penalties."""
+    penalty = None
+    if cell_penalty is not None:
+        costs = np.asarray(cell_penalty, dtype=float)
+        if costs.shape != grid.free.shape or not np.isfinite(costs).all() or np.any(costs < 0):
+            raise ValueError("cell_penalty must be finite, nonnegative and match the grid")
+        penalty = costs.ravel()
     t0 = time.perf_counter()
     s, t = grid.idx(*start), grid.idx(*goal)
     if not grid.free.flat[s] or not grid.free.flat[t]:
-        return _result("invalid", grid, [], [], 0, 0, None, 0.0, t0)
+        return _result("invalid", grid, [], [], 0, 0, None, preprocess_ms, t0)
     gr, gc = goal
     g = {s: 0}
     parent = {s: -1}
@@ -197,21 +204,24 @@ def astar(grid: Grid, start, goal, cutoff: int = 0) -> dict:
                 path.append(v)
                 v = parent[v]
             path.reverse()
-            return _result("success", grid, path, trace, len(trace), len(g), int(g[t]), 0.0, t0)
+            return _result("success", grid, path, trace, len(trace), len(g), len(path) - 1, preprocess_ms, t0)
         if cutoff and len(trace) >= cutoff:
             status = "cutoff"
             break
-        gv = g[v] + 1
         for u in nbr[v]:
             u = int(u)
-            if u < 0 or u in closed or g.get(u, 1 << 30) <= gv:   # -1 = no neighbour
+            if u < 0 or u in closed:
+                continue
+            edge_cost = 1 if penalty is None else 1 + 0.5 * (penalty[v] + penalty[u])
+            gv = g[v] + edge_cost
+            if g.get(u, float("inf")) <= gv:
                 continue
             g[u] = gv
             parent[u] = v
             r, c = divmod(u, grid.width)
             counter += 1
             heapq.heappush(heap, (gv + abs(r - gr) + abs(c - gc), counter, u))
-    return _result(status, grid, [], trace, len(trace), len(g), None, 0.0, t0)
+    return _result(status, grid, [], trace, len(trace), len(g), None, preprocess_ms, t0)
 
 
 def resolve_clearance_risk(grid: Grid, beta, mode, threshold, sigma, tau,
@@ -248,7 +258,8 @@ def guided_search(grid: Grid, start, goal, field: np.ndarray | None = None,
                   clearance_mode: str = "quadratic_hinge", clearance_threshold: float = 3.0,
                   clearance_sigma: float = 2.0, clearance_tau: float = 0.7,
                   clearance_penalty_map: np.ndarray | None = None,
-                  clearance_cache: ClearanceRiskMap | None = None) -> dict:
+                  clearance_cache: ClearanceRiskMap | None = None,
+                  field_cost_weight: float | None = None) -> dict:
     """Best-first search on the guidance field, optionally fused with the goal distance.
 
     ``clearance_beta > 0`` adds ``beta * R(D)`` to the priority map, where ``R`` is one of
@@ -264,6 +275,16 @@ def guided_search(grid: Grid, start, goal, field: np.ndarray | None = None,
     if field is not None and not np.isfinite(field).any():
         raise ValueError("the guidance field has no finite cell; build it from a trajectory "
                          "that touches free space")
+    if field_cost_weight is not None:
+        if not np.isfinite(field_cost_weight) or field_cost_weight < 0 or field is None:
+            raise ValueError("accumulated search requires a field and a finite nonnegative weight")
+        penalty = field_cost_weight * (1.0 - normalise_field(field, clip, weight))
+        if beta > 0:
+            clearance = resolve_clearance_risk(grid, beta, mode, threshold, sigma, tau,
+                                               clearance_penalty_map, clearance_cache)
+            penalty += beta * np.where(grid.free, clearance["risk"], 0.0)
+        return astar(grid, start, goal, cutoff, cell_penalty=penalty,
+                     preprocess_ms=(time.perf_counter() - t_pre) * 1000.0)
     d_hat, _ = normalise_distance(grid, goal, mode=distance)
     f_hat = (normalise_field(field, clip, weight) if field is not None
              else np.zeros((grid.height, grid.width)))

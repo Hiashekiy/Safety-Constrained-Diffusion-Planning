@@ -91,7 +91,8 @@ class GuidanceField:
                clearance_beta: float = 0.0, clearance_mode: str = "quadratic_hinge",
                clearance_threshold: float = 3.0, clearance_sigma: float = 2.0,
                clearance_tau: float = 0.7,
-               clearance_penalty_map: np.ndarray | None = None) -> dict:
+               clearance_penalty_map: np.ndarray | None = None,
+               field_cost_weight: float | None = None) -> dict:
         """Field-guided best-first search (needs :meth:`build` first unless alpha == 1).
 
         ``distance`` overrides the model chosen in the constructor for this call only.
@@ -118,7 +119,7 @@ class GuidanceField:
                               clearance_threshold=clearance_threshold,
                               clearance_sigma=clearance_sigma, clearance_tau=clearance_tau,
                               clearance_penalty_map=clearance_penalty_map,
-                              clearance_cache=self.clearance())
+                              clearance_cache=self.clearance(), field_cost_weight=field_cost_weight)
 
     def clearance(self) -> ClearanceRiskMap:
         """The clearance cache bound to this map (``D`` is computed on first use)."""

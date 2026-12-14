@@ -30,6 +30,8 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
+from scipy.ndimage import distance_transform_edt
+
 from safety_diffusion.data import InvalidMapPairError, MazeDataset
 from safety_diffusion.data.gauge_dataset import (TrajectoryTooShortError, build_gauge_sample,
                                                  load_sample)
@@ -43,6 +45,51 @@ from safety_diffusion.sampling.neural_iris_adapter import NeuralIRISError
 
 PAIRING_CSV = ROOT / "data" / "traj_map_pairing.csv"
 CACHE_RESET_EVERY = 100
+RESOLUTION_M = 0.1
+GUIDE_CLEARANCE_M = 0.10
+
+
+def clearance_of(blocked):
+    return distance_transform_edt(np.asarray(blocked) == 0) * RESOLUTION_M
+
+
+def sample_cells(points, blocked):
+    ci = np.clip(np.floor(points[:, 0] / RESOLUTION_M).astype(int), 0, blocked.shape[1] - 1)
+    ri = np.clip(np.floor(points[:, 1] / RESOLUTION_M).astype(int), 0, blocked.shape[0] - 1)
+    return ri, ci
+
+
+def jittered_guide(traj_m, blocked, clearance, rng, max_amplitude,
+                   need=GUIDE_CLEARANCE_M):
+    """Return (guide, mean offset) with a smooth sideways drift that stays free.
+
+    The drift is a low-frequency lateral field tapered to zero at both ends, clamped
+    per point by the local clearance, and shrunk until the shifted path is collision
+    free. A zero amplitude returns the input unchanged.
+    """
+    traj_m = np.asarray(traj_m, dtype=np.float64)
+    if max_amplitude <= 0.0:
+        return traj_m, 0.0
+    anchor = traj_m + 0.5 * 10.0
+    ri, ci = sample_cells(anchor, blocked)
+    free = np.clip(clearance[ri, ci] - need, 0.0, None)
+    tang = np.gradient(traj_m, axis=0)
+    tang /= np.maximum(np.linalg.norm(tang, axis=1, keepdims=True), 1e-9)
+    normal = np.stack([-tang[:, 1], tang[:, 0]], axis=1)
+    s = np.linspace(0.0, 1.0, len(traj_m))
+    lobes = float(rng.integers(1, 3))
+    shape = np.abs(np.sin(np.pi * s)) ** 0.5 * np.sin(2.0 * np.pi * lobes * s + rng.uniform(0.0, 2.0 * np.pi))
+    target = rng.uniform(0.6, 1.0) * float(max_amplitude)
+    for scale in (1.0, 0.75, 0.5, 0.3, 0.18, 0.1):
+        offset = np.clip(target * scale * shape, -free, free)
+        if not np.any(offset):
+            continue
+        cand = traj_m + offset[:, None] * normal
+        cri, cci = sample_cells(cand + 0.5 * 10.0, blocked)
+        if blocked[cri, cci].any() or float(clearance[cri, cci].min()) < need:
+            continue
+        return cand, float(np.abs(offset).mean())
+    return traj_m, 0.0
 
 
 def read_pairs(limit: int | None, path: Path = PAIRING_CSV) -> list[tuple[int, int]]:
@@ -84,6 +131,10 @@ def main() -> int:
     parser.add_argument("--pairs-csv", type=Path, default=PAIRING_CSV,
                         help="pairing table to read the (map, trajectory) pairs from")
     parser.add_argument("--progress-every", type=int, default=50)
+    parser.add_argument("--guide-shift", type=float, default=0.0,
+                        help="max sideways drift in metres applied to the guide used to "
+                             "build the regions; 0 keeps the guide equal to the GT")
+    parser.add_argument("--guide-shift-seed", type=int, default=0)
     args = parser.parse_args()
 
     if args.resume and args.cache_dir is None:
@@ -97,6 +148,8 @@ def main() -> int:
     known_rejected = {(int(entry["mid"]), int(entry["traj"])): entry
                       for entry in previous.get("rejected", [])}
 
+    shift_rng = np.random.default_rng(args.guide_shift_seed)
+    shift_sizes: list[float] = []
     reasons: Counter[str] = Counter()
     rejected: list[dict] = []
     kept_pairs: list[list[int]] = []
@@ -128,6 +181,8 @@ def main() -> int:
             "rejection_reasons": dict(reasons),
             "max_halfspaces": max_edges,
             "halfspace_histogram": {str(k): v for k, v in sorted(edge_histogram.items())},
+            "guide_shift_max": float(args.guide_shift),
+            "guide_shift_mean": round(float(np.mean(shift_sizes)), 4) if shift_sizes else 0.0,
             "retained_array_mb": round(kept_bytes / (1024 * 1024), 2),
             "seconds": round(elapsed, 1),
             "seconds_per_pair": round(elapsed / max(len(rejected) + kept, 1), 3),
@@ -173,34 +228,49 @@ def main() -> int:
             rejected.append(entry)
             continue
 
-        try:
-            sample = build_gauge_sample(mid, k, dataset=dataset, adapter=adapter)
-        except TrajectoryTooShortError as exc:
-            reasons["trajectory_too_short"] += 1
-            rejected.append({"mid": mid, "traj": k, "reason": "trajectory_too_short",
-                             "detail": str(exc)})
-            continue
-        except InvalidMapPairError as exc:
-            reasons["map_pairing"] += 1
-            rejected.append({"mid": mid, "traj": k, "reason": "map_pairing", "detail": str(exc)})
-            continue
-        except NeuralIRISError as exc:
-            reasons["neural_iris"] += 1
-            rejected.append({"mid": mid, "traj": k, "reason": "neural_iris", "detail": str(exc)})
-            continue
-        except RegionValidityError as exc:
-            reasons["region_geometry"] += 1
-            rejected.append({"mid": mid, "traj": k, "reason": "region_geometry", "detail": str(exc)})
-            continue
-        except Exception as exc:  # keep the sweep going, but do not hide the class
-            reasons[f"other:{type(exc).__name__}"] += 1
-            rejected.append({"mid": mid, "traj": k, "reason": type(exc).__name__, "detail": str(exc)})
-            continue
+        candidates: list[tuple[object, float]] = [(None, 0.0)]
+        if args.guide_shift > 0.0:
+            blocked, traj_m, _pair = dataset.sample(mid, k)
+            clearance = clearance_of(blocked)
+            candidates = []
+            for amplitude in (args.guide_shift, args.guide_shift / 2.0, args.guide_shift / 4.0):
+                shifted, shift_mean = jittered_guide(traj_m, blocked, clearance,
+                                                     shift_rng, amplitude)
+                candidates.append((shifted, shift_mean))
+            candidates.append((traj_m, 0.0))
 
-        if not sample.sample_valid:
-            reasons["gt_outside_regions"] += 1
-            rejected.append({"mid": mid, "traj": k, "reason": "gt_outside_regions",
-                             "detail": f"{int((~sample.valid_mask).sum())} GT points outside"})
+        sample = None
+        failure: tuple[str, str] | None = None
+        for guide_m, shift_mean in candidates:
+            try:
+                attempt = build_gauge_sample(mid, k, dataset=dataset, adapter=adapter,
+                                             guide_trajectory=guide_m)
+            except TrajectoryTooShortError as exc:
+                failure = ("trajectory_too_short", str(exc))
+                break
+            except InvalidMapPairError as exc:
+                failure = ("map_pairing", str(exc))
+                break
+            except NeuralIRISError as exc:
+                failure = ("neural_iris", str(exc))
+                break
+            except RegionValidityError as exc:
+                failure = ("region_geometry", str(exc))
+                break
+            except Exception as exc:  # keep the sweep going, but do not hide the class
+                failure = (type(exc).__name__, str(exc))
+                break
+            if attempt.sample_valid:
+                sample = attempt
+                shift_sizes.append(float(shift_mean))
+                break
+            failure = ("gt_outside_regions",
+                       f"{int((~attempt.valid_mask).sum())} GT points outside")
+
+        if sample is None:
+            reason, detail = failure or ("gt_outside_regions", "no valid shift")
+            reasons[reason] += 1
+            rejected.append({"mid": mid, "traj": k, "reason": reason, "detail": detail})
             continue
 
         if args.cache_dir is not None:

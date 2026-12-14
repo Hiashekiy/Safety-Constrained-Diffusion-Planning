@@ -26,7 +26,7 @@ from safety_diffusion.models import GaugeDiPPERPolicy
 from safety_diffusion.sampling import make_iris_adapter
 from safety_diffusion.sampling.neural_iris_adapter import NeuralIRISError
 from safety_diffusion.geometry.regions import RegionValidityError
-from safety_diffusion.sampling.regions import regions_from_guide, regions_to_unit_box
+from safety_diffusion.sampling.regions import regions_from_searched_guide, regions_to_unit_box
 from safety_diffusion.training import GaugeSampler
 
 CHECKPOINT = ROOT / "third_party/dipper/models/model_logg_epoch_5_batch_71999.pth"
@@ -147,15 +147,16 @@ def main() -> int:
     goal = torch.tensor(gt_unit[[-1]], dtype=torch.float32)
 
     def provider(guide_unit: np.ndarray, device_name: str):
-        seq, _ = regions_from_guide(guide_unit[0] * 5.0, blocked, adapter,
-                                    stations=args.stations, on_invalid="copy_previous")
+        seq, _, info = regions_from_searched_guide(guide_unit[0], blocked, adapter,
+                                                   stations=args.stations)
         if not seq.valid:
             raise RegionValidityError(
                 "guide regions contain unverified copies: %s" % seq.diagnostics["unverified_regions"])
         A, bias, centre, mask = regions_to_unit_box(seq)
-        print("  guide regions: overlaps %d, min area %.3f m^2, copied %d, min offset %.3f m" %
-              (seq.diagnostics["overlap_count"], seq.diagnostics["overlap_area_min"],
-               seq.diagnostics["copied_regions"], seq.min_offset))
+        print("  searched guide: %.2f m -> %.2f m, regions overlap %d, min area %.3f m^2, "
+              "copied %d, min offset %.3f m" %
+              (info["guide_length_m"], info["searched_length_m"], seq.diagnostics["overlap_count"],
+               seq.diagnostics["overlap_area_min"], seq.diagnostics["copied_regions"], seq.min_offset))
         return A[None], bias[None], centre[None], mask[None]
 
     # Only the endpoint inverse maps can fail: the constrained loop never inverse-maps.

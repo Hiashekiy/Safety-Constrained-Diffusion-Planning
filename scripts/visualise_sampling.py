@@ -176,6 +176,8 @@ def main() -> int:
     parser.add_argument("--device", type=str, default="cpu")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--timesteps", type=str, default=DEFAULT_TIMESTEPS)
+    parser.add_argument("--no-side", action="store_true",
+                        help="ablation: keep the Gauge maps but never inject the polygon token")
     parser.add_argument("--out", type=Path, default=ROOT / "outputs" / "visualise_sampling")
     args = parser.parse_args()
 
@@ -191,7 +193,8 @@ def main() -> int:
 
     sampler = GaugeSampler(policy,
                            alphas_cumprod=diffusion_schedule()["alphas_cumprod"],
-                           device=args.device, on_inverse_failure="mark")
+                           device=args.device, on_inverse_failure="mark",
+                           side_branch=not args.no_side)
 
     report = {"schedule": phase_table(), "device": args.device, "seed": args.seed,
               "timesteps": timesteps, "samples": [], "skipped": []}

@@ -113,3 +113,27 @@ def regions_to_unit_box(seq: RegionSequence, map_size_m: float = MAP_SIZE_M):
     """Halfspaces, bias, centre and mask in the [-1, 1] unit box."""
     A, bias, centre = to_unit_box(seq.A, seq.bias, seq.centre, map_size_m=map_size_m)
     return A, bias, centre, seq.mask
+
+def regions_from_searched_guide(guide_unit, blocked: np.ndarray, adapter, *,
+                                inflation_cells: int = 3,
+                                stations: int = ORIGINAL_REGION_COUNT,
+                                smoothing: int = 3,
+                                tolerance_m: float = 0.05,
+                                resolution_m: float = RESOLUTION_M):
+    """Closed-loop corridor: search a collision-free path, then fit one region per station.
+
+    The guidance output may cross walls, so the search runs on the inflated grid first and the
+    corridor is built on the smoothed result. Returns the sequence, the stations in the map
+    frame and the search diagnostics.
+    """
+    from .safe_guide import search_safe_path, simplify_path, smooth_path
+
+    guide_unit = np.asarray(guide_unit, dtype=np.float64).reshape(-1, 2)
+    path_m, info = search_safe_path(blocked, guide_unit, inflation_cells=int(inflation_cells))
+    smoothed = simplify_path(smooth_path(path_m, iterations=int(smoothing)),
+                             tolerance_m=float(tolerance_m))
+    seq, stations_m = regions_from_guide(smoothed - 0.5 * MAP_SIZE_M, blocked, adapter,
+                                         stations=stations, resolution_m=resolution_m,
+                                         on_invalid="copy_previous")
+    info["region_source"] = "search"
+    return seq, stations_m, info

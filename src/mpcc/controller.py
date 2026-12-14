@@ -454,7 +454,10 @@ class MPCCController:
             out = SolveOutcome(False, Reason.TIMEOUT)
         if not out.ok:
             self._fallback = "brake"
-            return self._hold(m), error or out.reason
+            hold = self._hold(m)
+            if hold.ok and out.detail and not error:
+                hold.detail = out.detail
+            return hold, error or out.reason
         self._warm, self._holding = out, False
         self._accepted = True
         plan = self._plan

@@ -66,6 +66,15 @@
         </select>
       </div>
       <div class="row">
+        <label for="sel-noise">噪声方式</label>
+        <select id="sel-noise" disabled>
+          <option value="off">不加噪（入口与逐步都为 0）</option>
+          <option value="entry">只加入口噪声</option>
+          <option value="step">只加逐步噪声</option>
+          <option value="both">标准 DDPM（入口 + 逐步）</option>
+        </select>
+      </div>
+      <div class="row">
         <label for="sel-clearance">引导搜索净空</label>
         <select id="sel-clearance">
           <option value="0" selected>关闭（贴膨胀边界）</option>

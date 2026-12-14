@@ -425,6 +425,7 @@ var state = {
   dpr: 1,
   healthTimer: null,
   ready: false,
+  noiseModes: [],
   live: null,         // {trail, position, prediction, swaps, regions} of a live run
   liveSince: 0,
   liveRegionsVersion: -1,
@@ -451,8 +452,10 @@ async function getJson(url) {
 
 function updateModelConfig() {
   var model = state.models.find(function (item) { return item.model === el.selModel.value; });
+  var noise = state.noiseModes.find(function (item) { return item.noise === el.selNoise.value; });
   el.modelConfig.textContent = model
     ? model.guidance_steps + " 步引导 + " + model.constrained_steps + " 步约束"
+      + (noise ? " · " + noise.noise_label : "")
     : "";
 }
 
@@ -477,6 +480,18 @@ function pollHealth() {
         });
         el.selModel.value = h.model;
         el.selModel.disabled = false;
+        if (h.noise_modes) {
+          state.noiseModes = h.noise_modes;
+          el.selNoise.replaceChildren();
+          state.noiseModes.forEach(function (mode) {
+            var option = document.createElement("option");
+            option.value = mode.noise;
+            option.textContent = mode.noise_label;
+            el.selNoise.appendChild(option);
+          });
+          el.selNoise.value = h.noise || "off";
+          el.selNoise.disabled = false;
+        }
         updateModelConfig();
         if (!state.map) loadMap();
         return;
@@ -646,6 +661,7 @@ async function generate() {
         goal_unit: unitFromMetres(state.goal_m),
         seed: null,
         model: el.selModel.value,
+        noise: el.selNoise.value,
         alpha: parseFloat(el.selAlpha.value),
         clearance_beta: parseFloat(el.selClearance.value),
         search_inflation: el.chkSearchInflation.checked,
@@ -1110,6 +1126,7 @@ function initPanel() {
   el.chkAccumulatedField = document.getElementById("chk-accumulated-field");
   el.modelConfig = document.getElementById("model-config");
   el.selModel = document.getElementById("sel-model");
+  el.selNoise = document.getElementById("sel-noise");
   el.statusText = document.getElementById("status-text");
   el.statusDot = document.getElementById("status-dot");
   el.statusNote = document.getElementById("status-note");
@@ -1178,6 +1195,10 @@ function initPanel() {
   el.selModel.addEventListener("change", function () {
     updateModelConfig();
     setNote("模型已切换，重新生成后生效");
+  });
+  el.selNoise.addEventListener("change", function () {
+    updateModelConfig();
+    setNote("噪声方式已切换，重新生成后生效");
   });
   el.chkAccumulatedField.addEventListener("change", function () {
     el.selAlpha.disabled = el.chkAccumulatedField.checked;

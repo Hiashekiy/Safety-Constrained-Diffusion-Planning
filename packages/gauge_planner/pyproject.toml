@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "gauge-planner"
-version = "0.1.0"
-description = "Gauge-constrained convex-corridor diffusion planner: occupancy map plus start and goal in, trajectory plus convex corridor out"
+version = "0.2.0"
+description = "Gauge-constrained convex-corridor diffusion planning, MPCC corridor tracking and a closed-loop real-time session, with a browser panel"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
@@ -19,6 +19,9 @@ dependencies = [
 
 [project.optional-dependencies]
 opencv = ["opencv-python-headless>=4.8"]
+control = ["hpipm-python>=0.2"]
+panel = ["hpipm-python>=0.2", "opencv-python-headless>=4.8"]
+all = ["hpipm-python>=0.2", "opencv-python-headless>=4.8"]
 
 [project.scripts]
 gauge-planner = "gauge_planner.cli:main"
@@ -38,4 +41,7 @@ gauge_planner = [
   "_vendor/third_party/iris_region/iris_region/ray_center/*.py",
   "_vendor/third_party/iris_region/iris_region/*/*.json",
   "_vendor/third_party/field-guided-search/src/field_guided_search/*.py",
+  "panel/static/*.html",
+  "panel/static/*.css",
+  "panel/static/*.js",
 ]

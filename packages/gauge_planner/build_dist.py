@@ -19,11 +19,17 @@ from pathlib import Path
 
 NAME = "gauge_planner"
 DIST = "gauge-planner"
-VERSION = "0.1.0"
-SUMMARY = ("Gauge-constrained convex-corridor diffusion planner: occupancy map plus start "
-           "and goal in, trajectory plus convex corridor out")
+VERSION = "0.2.0"
+SUMMARY = ("Gauge-constrained convex-corridor diffusion planning, MPCC corridor tracking and a "
+           "closed-loop real-time session, with a browser panel")
 REQUIRES = ["numpy>=1.24", "scipy>=1.10", "torch>=2.0", "matplotlib>=3.6", "shapely>=2.0",
             "pillow>=9.0"]
+EXTRAS = {
+    "opencv": ["opencv-python-headless>=4.8"],
+    "control": ["hpipm-python>=0.2"],
+    "panel": ["hpipm-python>=0.2", "opencv-python-headless>=4.8"],
+    "all": ["hpipm-python>=0.2", "opencv-python-headless>=4.8"],
+}
 
 ROOT = Path(__file__).resolve().parent
 DIST_INFO = f"{NAME}-{VERSION}.dist-info"
@@ -41,6 +47,9 @@ def metadata() -> str:
     lines = ["Metadata-Version: 2.1", f"Name: {DIST}", f"Version: {VERSION}",
              f"Summary: {SUMMARY}", "Requires-Python: >=3.10"]
     lines += [f"Requires-Dist: {entry}" for entry in REQUIRES]
+    for extra, entries in EXTRAS.items():
+        lines.append(f"Provides-Extra: {extra}")
+        lines += [f'Requires-Dist: {entry}; extra == "{extra}"' for entry in entries]
     return "\n".join(lines) + "\n"
 
 
@@ -73,7 +82,8 @@ def build_sdist(out_dir: Path) -> Path:
     sdist_path = out_dir / f"{NAME}-{VERSION}.tar.gz"
     prefix = f"{NAME}-{VERSION}"
     extra = {"pyproject.toml": ROOT / "pyproject.toml", "MANIFEST.in": ROOT / "MANIFEST.in",
-             "README.md": ROOT / "README.md"}
+             "README.md": ROOT / "README.md", "FILES.md": ROOT / "FILES.md",
+             "sync_vendor.py": ROOT / "sync_vendor.py"}
     with tarfile.open(sdist_path, "w:gz") as archive:
         for relative in package_files():
             archive.add(ROOT / relative, arcname=f"{prefix}/{relative.as_posix()}")

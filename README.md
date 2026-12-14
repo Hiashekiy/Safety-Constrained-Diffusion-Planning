@@ -81,11 +81,23 @@ Safety-Constrained Diffusion Planning/
 │       ├─ noise_step.py        训练步：逆映射 GT → 区域相对隐变量加噪 → 正映射
 │       ├─ inference.py         引导 → 建区域 → 切换重加噪 → 约束反向扩散
 │       └─ train.py             训练循环与运行摘要
+├─ src/mpcc/                    MPCC 走廊跟踪控制器（开发副本，发布副本在 packages/）
+│   ├─ types.py                 配置、请求、结果与原因码
+│   ├─ path.py                  折线几何、走廊归一化、区域分配、速度剖面
+│   ├─ solver.py                HPIPM 组装与求解后的独立校验
+│   └─ controller.py            一个同步控制周期与事务式换路
+├─ packages/gauge_planner/      可安装包：规划 + MPCC 跟踪 + 闭环实时 + 浏览器面板
+│   ├─ pyproject.toml / MANIFEST.in / build_dist.py   打包元数据与手工打包脚本
+│   ├─ README.md / FILES.md     安装用法 / 逐文件说明
+│   ├─ gauge_planner/mpcc/      控制器的发布副本（与 src/mpcc 一致）
+│   ├─ gauge_planner/control/   bridge / replay / session：计划到控制器的接缝
+│   ├─ gauge_planner/panel/     面板后端与静态资源（原 scripts/panel 已并入这里）
+│   ├─ gauge_planner/_vendor/   safety_diffusion 与三份第三方库的副本
+│   └─ tests/                   包内测试，不需要权重
 ├─ scripts/
 │   ├─ demo_safe_guide_pipeline.py  主入口：安全引导 + 区域 + 采样，支持 --pairs 批量
-│   ├─ panel_server.py          可视面板后端：本地http服务，一次请求跑完整条链路并回 100 帧
+│   ├─ panel_server.py          可视面板启动壳：转调 gauge_planner.panel，后端与前端都在包里
 │   ├─ profile_pipeline.py      单次规划的分阶段计时（批次 1，逐段打印耗时与占比）
-│   ├─ panel/                   可视面板前端：index.html / panel.js / panel.css（原生 JS）
 │   ├─ train_gauge.py           训练 side branch（--cache-dir / --epochs / --out）
 │   ├─ audit_baseline_collisions.py / audit_gauge_on_collisions.py / audit_collision_stability.py  碰撞审计
 │   ├─ visualise_regions.py / visualise_trained_model.py / visualise_sampling.py  可视化
@@ -113,17 +125,20 @@ Safety-Constrained Diffusion Planning/
 2. **模型**：基础模型是 DiPPeR 的原始权重，代码在仓库 `dipper/`，本目录只记录调用契约，见 `src/safety_diffusion/models/README.md`。
 3. **数据**：`data/traj_map_pairing.csv` 修正「文件名里的地图号不等于轨迹实际规划的那张图」的配对问题；`src/safety_diffusion/data/traj_map.py` 是判定逻辑。训练样本取轨迹上**连续 160 个点**（`gauge_dataset.trajectory_window`，保留数据集约 0.05 m 的原始步长，与官方 `action_horizon=160` 一致）；点数不足 160 的轨迹直接拒绝，不做重采样。
 
-## 可安装的规划包
+## 可安装的规划与控制包
 
-仓库根目录的 `gauge_planner-0.1.0-py3-none-any.whl` 是独立的 Python 包：输入占据地图、起点、终点，输出 160 点轨迹与 160 个凸多边形走廊。源码在 `packages/gauge_planner/`，包含 DiPPeR、Neural-IRIS、field-guided search 与 Gauge 采样的精简副本，只把四个权重文件留作外部依赖。
+仓库根目录的 `gauge_planner-0.2.0-py3-none-any.whl` 把三件事打进同一个包：扩散规划（输入占据地图、起点、终点，输出 160 点轨迹与 160 个凸多边形走廊）、MPCC 走廊跟踪、以及带重规划线程的闭环实时会话；浏览器面板也随包发布。源码在 `packages/gauge_planner/`，包含 DiPPeR、Neural-IRIS、field-guided search 与 Gauge 采样的精简副本，只把四个权重文件和 `hpipm_python` 留作外部依赖。
 
 ```powershell
-pip install gauge_planner-0.1.0-py3-none-any.whl
+pip install gauge_planner-0.2.0-py3-none-any.whl
 gauge-planner doctor
 gauge-planner plan --map data\data_20230908-113959_10k_maps_100_traj\maze_occu_200.png --start -3.49 1.05 --goal -0.49 -3.30 --out outputs\plan_maze200
+gauge-planner track --plan outputs\plan_maze200 --out outputs\track_maze200 --speed 0.4
+gauge-planner sim --map data\data_20230908-113959_10k_maps_100_traj\maze_occu_200.png --start -3.49 1.05 --goal -0.49 -3.30 --seconds 60 --out outputs\sim_maze200
+gauge-planner panel --device cuda
 ```
 
-输出目录含 `trajectory.npy/csv`、`waypoints.csv`（0.2 m 弧长降采样，给飞控）、`corridor.json`、`corridor.geojson`、`plan.json` 与 `preview.png`。详见 `packages/gauge_planner/README.md`。重新打包：`python packages\gauge_planner\build_dist.py --out .`。
+`plan` 的输出目录含 `trajectory.npy/csv`、`waypoints.csv`（0.2 m 弧长降采样，给飞控）、`corridor.json`、`corridor.geojson`、`plan.json` 与 `preview.png`；`track` 写 `trail.csv`、`steps.csv`、`track.json`；`sim` 写 `simulation.json` 与 `trail.csv`。安装、权重查找、五个子命令与 Python 接口见 `packages/gauge_planner/README.md`，逐文件职责见 `packages/gauge_planner/FILES.md`。`scripts/panel_server.py` 现在只是转调 `gauge_planner.panel` 的薄壳，从仓库直接启动面板仍然可用。重新打包前先跑 `python packages\gauge_planner\sync_vendor.py`，确认包内副本与 `src/`、`third_party/` 一致（带 `--write` 可自动同步），再执行 `python packages\gauge_planner\build_dist.py --out .`。
 
 ## 目录内的第三方代码
 

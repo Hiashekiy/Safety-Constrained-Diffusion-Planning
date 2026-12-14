@@ -56,6 +56,15 @@ def main() -> int:
     parser.add_argument("--off-label-prob", type=float, default=0.0,
                         help="fraction of steps trained from a displaced latent")
     parser.add_argument("--off-label-min-timestep", type=int, default=40)
+    parser.add_argument("--train-scope", choices=("side", "base", "full"), default="side",
+                        help="side: train the Polygon-FiLM branch (default); "
+                             "base: ablation arm that trains the unfrozen base with no injection; "
+                             "full: train base and side branch over the whole 100 -> 0 loop")
+    parser.add_argument("--high-band-prob", type=float, default=0.0,
+                        help="fraction of steps that train the guidance band (t 99..80, "
+                             "unwarped); requires --train-scope full")
+    parser.add_argument("--no-injection", action="store_true",
+                        help="do not inject the polygon token; required with --train-scope base")
     parser.add_argument("--out", type=Path, default=ROOT / "outputs" / "gauge_train_small")
     args = parser.parse_args()
 
@@ -67,7 +76,10 @@ def main() -> int:
                          cache_dir=args.cache_dir, log_every=args.log_every,
                          smooth_mu=args.smooth_mu,
                          off_label_prob=args.off_label_prob,
-                         off_label_min_timestep=args.off_label_min_timestep)
+                         off_label_min_timestep=args.off_label_min_timestep,
+                         train_scope=args.train_scope,
+                         injection=not args.no_injection,
+                         high_band_prob=args.high_band_prob)
 
     if args.cache_dir is not None:
         summary = train(config)
@@ -88,11 +100,17 @@ def main() -> int:
               % (summary["smooth_mu"], sum(smooths) / len(smooths)))
     print("grad norm first/last %.6f / %.6f"
           % (summary["steps"][0]["grad_norm"], summary["steps"][-1]["grad_norm"]))
-    print("side branch moved %.6f (L2)" % summary["side_param_delta_l2"])
+    print("train scope %s, injection %s, high band prob %.2f"
+          % (summary["train_scope"], summary["injection"], summary["high_band_prob"]))
+    for name, value in summary["band_stats"].items():
+        print("  band %-12s steps %6d  mean loss %s"
+              % (name, value["steps"],
+                 "n/a" if value["mean_loss"] is None else "%.6f" % value["mean_loss"]))
+    print("trained parameters moved %.6f (L2)" % summary["trained_param_delta_l2"])
     print("base unchanged: %s (%.6f -> %.6f)"
           % (summary["base_unchanged"], summary["base_fingerprint_before"],
              summary["base_fingerprint_after"]))
-    print("side branch saved to", summary["side_branch"])
+    print("checkpoint saved to", summary["side_branch"] or summary["full_state"])
     print(json.dumps({"parameter_counts": summary["parameter_counts"]}, indent=2))
     return 0
 

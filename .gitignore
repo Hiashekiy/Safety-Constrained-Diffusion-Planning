@@ -10,3 +10,7 @@ results/
 !docs/**/*.png
 
 data/data_20230908-113959_10k_maps_100_traj/
+*.pt
+out/
+packages/gauge_planner/gauge_planner/weights/
+scripts/_tmp_*.py

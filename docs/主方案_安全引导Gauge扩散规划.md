@@ -215,6 +215,24 @@ GT-guide 的对照臂在 233:14 上是 0.44 m，安全引导是 0.46 m，差 2 c
 
 在本来就不困难的样本上，硬约束让 ADE 涨 5 到 8 cm，这是约束的正常代价。
 
+### 5.6 polygon 注入消融（`outputs/eval_hard/ablation_no_side.json`）
+
+把约束阶段的 Polygon-FiLM 注入关掉（`GaugeSampler(side_branch=False)`，等价于 gate 恒为 0），Gauge 映射、隐变量单位、端点固定与最终解码全部不变。19 对冻结样本 × 4 种子，2 引导 + 4 约束：
+
+| 臂 | 成功 / 失败 | ADE 均值 | ADE 中位 | 折痕 | 落区 | 撞墙 | 延迟 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 注入开（`baseline_2plus4.json`） | 74 / 2 | 0.412 m | 0.164 m | 0.188 m | 1.00 | 0 | 217 ms |
+| 注入关（`ablation_no_side.json`） | 74 / 2 | 0.699 m | 0.494 m | 1.074 m | 1.00 | 2 | 220 ms |
+
+两臂共用同一批 (map, traj, seed)，74 对逐样本比较：73 对变差、1 对变好，ADE 中位差 $+0.326$ m，折痕中位差 $+0.889$ m。落区仍为 100%，说明区域约束由 Gauge 映射而非网络保证；注入负责的是形状，去掉后轨迹在走廊里抖成锯齿（`outputs/ablation_viz/gate_off/maze_250_traj_1.png`，250:1 seed 1 ADE 0.41 m）。同一对样本上纯 DiPPeR 环路（`mode="baseline"`）是 0.018 m，即喂了 Gauge 映射输入却去掉注入，比什么都不做更差。
+
+复现：
+
+```
+$env:PYTHONPATH="src"; & "E:\CondaEnvData\envs\GGMPC\python.exe" scripts\eval_hard.py --side-checkpoint outputs\gauge_train_160c_centroid_s0p1\gauge_side_branch.pt --guidance-steps 2 --constrained-steps 4 --device cuda --out outputs\eval_hard --tag baseline_2plus4
+$env:PYTHONPATH="src"; & "E:\CondaEnvData\envs\GGMPC\python.exe" scripts\eval_hard.py --side-checkpoint outputs\gauge_train_160c_centroid_s0p1\gauge_side_branch.pt --guidance-steps 2 --constrained-steps 4 --device cuda --out outputs\eval_hard --tag ablation_no_side --no-side
+```
+
 ## 6 已知限制
 
 - 引导依赖基座网络。官方模型 4% 的样本会穿墙，安全引导层能救回可行性，但救不回精度：难样本最终 ADE 仍在 0.4 m 量级。
@@ -272,7 +290,9 @@ $env:PYTHONPATH="src"; & "E:\CondaEnvData\envs\GGMPC\python.exe" scripts\visuali
 | 审计 | `scripts/audit_*.py`、`outputs/collision_audit/README.md` |
 | 训练产物 | `outputs/gauge_train_160c_s0p1/`（两阶段规则口径，规则已移除）、`outputs/gauge_train_160c_centroid_s0p1/`（面积质心口径） |
 | 缓存重算中心 | 已移除：`scripts/recentre_cache.py` 随两阶段中心规则一并删除，质心缓存不再单独重算 |
-| 可安装规划包 | `packages/gauge_planner/`，产物 `gauge_planner-0.1.0-py3-none-any.whl` |
+| 可安装包（规划 + 跟踪 + 闭环） | `packages/gauge_planner/`，产物 `gauge_planner-0.2.0-py3-none-any.whl`，逐文件说明见 `packages/gauge_planner/FILES.md` |
+| MPCC 控制器 | `src/mpcc/`（`types` / `path` / `solver` / `controller`），发布副本在 `packages/gauge_planner/gauge_planner/mpcc/` |
+| 闭环实时模式 | `packages/gauge_planner/gauge_planner/control/`（`bridge` / `replay` / `session`）与 `closed_loop.py`、面板的 `LiveSession` |
 | 可视化 | `scripts/visualise_regions.py`、`scripts/visualise_sampling.py`、`scripts/visualise_trained_model.py`、`scripts/diagnose_gauge_snr.py` |
 
 ## 9 与 V7 设计文档的差异
